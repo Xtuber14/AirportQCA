@@ -13,6 +13,7 @@
 #include "../include/qca_regs.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOLocks.h>
 
 class QCAPCIDevice;
 
@@ -30,10 +31,21 @@ public:
 
     bool initPipes();
     void startPipes();
+    void haltPipes();
     void stopPipes();
+    void enableRxInterrupts();
+    void clearRxInterrupts();
+    bool hasRxPending() const;
+    void flushDiagnostics();
+
+    /* Destination RX buffer posting and diagnostics (ath10k_ce_rx_post_buf). */
+    bool rxPostBuffers(u32 pipeId, u32 count);
+    u32  rxPendingCount(u32 pipeId) const;
+    void dumpPipeState(const char *tag, u32 pipeId);
 
     /* Buffer Send / Receive over CE */
-    int send(u32 pipeId, void *buf, u32 len);
+    int send(u32 pipeId, void *buf, u32 len, bool *submitted = nullptr,
+             u16 descriptorFlags = CE_DESC_META_DATA_BMI);
     int recv(u32 pipeId, void *buf, u32 *len);
 
     /* Diagnostic window (CE7): move data between the host and the
@@ -65,7 +77,10 @@ private:
         /* Buffer of the transfer that is still in flight. ath10k keeps
            the request buffer mapped until the BMI response has arrived;
            the buffer is released when the next transfer is posted. */
-        IOBufferMemoryDescriptor *pendingDma;
+            IOBufferMemoryDescriptor *srcBounceMem;
+        UInt8 *srcBounce;
+        dma_addr_t srcBouncePhys;
+        bool srcBounceBusy;
 
         u32 srcWrIdx;
         u32 srcRdIdx;
@@ -75,8 +90,12 @@ private:
 
     QCAPCIDevice *fPci;
     CEPipe fPipes[CE_COUNT];
+    IOLock *fSendLocks[CE_COUNT];
+    u32 fLastSendWrIdx = 0;
+    u32 fLastStallPipe = UINT32_MAX;
+    bool fSendDiagDirty = false;
+    bool fStallDiagDirty = false;
 
-    void releasePending(CEPipe &pipe);
 
     /* Diagnostic window helpers (CE7). */
     int diagSendRaw(u32 addr, u32 len, u32 flags);

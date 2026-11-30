@@ -17,8 +17,8 @@
 #define IO80211InfraProtocol_h
 
 #include <IOKit/IOService.h>
-#include <Airport/apple80211_var.h>
-#include <Airport/apple80211_ioctl.h>
+#include "apple80211_var.h"
+#include "apple80211_ioctl.h"
 
 struct apple80211_sta_ie_data;
 struct apple80211_sta_stats_data;

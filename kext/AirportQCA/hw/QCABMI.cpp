@@ -28,6 +28,16 @@ int QCABMI::exchangeMessage(const void *req, u32 reqLen, void *resp, u32 *respLe
     QCACopyEngine *ce = fPci->getCopyEngine();
     if (!ce) return -1;
 
+    /* Mirror ath10k_pci_hif_exchange_bmi_msg(): post a CE1 RX buffer right
+       before queueing the BMI request on CE0. */
+    if (resp && respLen && *respLen > 0 && ce->rxPendingCount(1) == 0) {
+        if (!ce->rxPostBuffers(1, 1)) {
+            qca_err("Failed to post CE1 RX buffer for BMI response");
+            fPci->setDiagStr("QCABmiFail", "rx-post");
+            return -1;
+        }
+    }
+
     /* Submit BMI command over CE0 */
     if (ce->send(0, (void*)req, reqLen) != 0) {
         qca_err("Failed to send BMI command via CE0");
@@ -36,9 +46,9 @@ int QCABMI::exchangeMessage(const void *req, u32 reqLen, void *resp, u32 *respLe
     }
     fPci->setDiagStr("QCABmiLast", "sent");
 
-    /* If waiting for response, poll CE1 with timeout */
+    /* If waiting for response, poll CE1 with BMI_COMMUNICATION_TIMEOUT_HZ (3 s). */
     if (resp && respLen && *respLen > 0) {
-        int timeoutMs = 1000;
+        int timeoutMs = 3000;
         while (timeoutMs > 0) {
             if (ce->recv(1, resp, respLen) == 0) {
                 fPci->setDiagStr("QCABmiLast", "recv");
@@ -63,20 +73,31 @@ int QCABMI::getTargetInfo(struct bmi_target_info *info)
         __le32 cmd;
     } req;
 
+    /* ath10k union bmi_resp.get_target_info is 12 bytes: { len, version, type }. */
     struct {
+        __le32 len;
         __le32 version;
         __le32 type;
-    } resp;
+    } resp = {};
 
     req.cmd = cpu_to_le32(BMI_GET_TARGET_INFO);
     u32 respLen = sizeof(resp);
 
     int ret = exchangeMessage(&req, sizeof(req), &resp, &respLen);
-    if (ret == 0 && respLen >= sizeof(resp)) {
-        info->version = le32_to_cpu(resp.version);
-        info->type = le32_to_cpu(resp.type);
-        qca_info("BMI target info: version = 0x%08x, type = 0x%08x", info->version, info->type);
-        return 0;
+    if (ret == 0) {
+        fPci->setDiagProp("QCABmiInfoLen", respLen);
+        if (respLen >= sizeof(resp)) {
+            info->version = le32_to_cpu(resp.version);
+            info->type = le32_to_cpu(resp.type);
+            qca_info("BMI target info: version = 0x%08x, type = 0x%08x", info->version, info->type);
+            return 0;
+        }
+        if (respLen == 8) {
+            info->version = le32_to_cpu(resp.len);
+            info->type = le32_to_cpu(resp.version);
+            qca_info("BMI target info (8B): version = 0x%08x, type = 0x%08x", info->version, info->type);
+            return 0;
+        }
     }
 
     return -1;

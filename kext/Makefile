@@ -10,6 +10,17 @@ CC      := clang
 CXX     := clang++
 
 ARCH    := x86_64
+QCA_PASSIVE_SCAN_TEST ?= 0
+QCA_SCAN_TEST ?= $(if $(filter 1,$(QCA_PASSIVE_SCAN_TEST)),passive,ath10k-join)
+ifneq ($(words $(filter default passive active ath10k-radio ath10k-passive ath10k-tahoe ath10k-join,$(QCA_SCAN_TEST))),1)
+$(error QCA_SCAN_TEST must be default, passive, active, ath10k-radio, ath10k-passive, ath10k-tahoe, or ath10k-join)
+endif
+QCA_SCAN_FLAGS := -DQCA_PASSIVE_SCAN_TEST=$(if $(filter passive,$(QCA_SCAN_TEST)),1,0) \
+	-DQCA_ACTIVE_SCAN_TEST=$(if $(filter active ath10k-radio ath10k-passive ath10k-tahoe ath10k-join,$(QCA_SCAN_TEST)),1,0) \
+	-DQCA_ATH10K_RADIO_TEST=$(if $(filter ath10k-radio ath10k-passive ath10k-tahoe ath10k-join,$(QCA_SCAN_TEST)),1,0) \
+	-DQCA_ATH10K_PASSIVE_TEST=$(if $(filter ath10k-passive ath10k-tahoe ath10k-join,$(QCA_SCAN_TEST)),1,0) \
+	-DQCA_ATH10K_TAHOE_TEST=$(if $(filter ath10k-tahoe,$(QCA_SCAN_TEST)),1,0) \
+	-DQCA_NATIVE_JOIN_TEST=$(if $(filter ath10k-join,$(QCA_SCAN_TEST)),1,0)
 
 # Strict Kernel Flags (Prevents any user-space library conflict)
 KERNEL_COMMON_FLAGS := \
@@ -42,7 +53,8 @@ KERNEL_CXXFLAGS := \
 	-std=c++14 \
 	-fno-rtti \
 	-nostdinc++ \
-	-Wno-inconsistent-missing-override
+	-Wno-inconsistent-missing-override \
+	-Wno-invalid-offsetof
 
 # Linker flags for pure Mach-O 64-bit KEXT bundle
 LDFLAGS := \
@@ -70,14 +82,17 @@ AIRPORT_SRCS := \
 	$(AIRPORT_DIR)/hw/QCABMI.cpp \
 	$(AIRPORT_DIR)/hw/QCAHTC.cpp \
 	$(AIRPORT_DIR)/hw/QCAWMI.cpp \
-	$(AIRPORT_DIR)/hw/QCAHTT.cpp
+	$(AIRPORT_DIR)/hw/QCAHTT.cpp \
+	$(AIRPORT_DIR)/hw/QCAKernelCrypto.cpp
 
 AIRPORT_OBJS := $(patsubst %.cpp, $(BUILD_DIR)/%.o, $(patsubst %.c, $(BUILD_DIR)/%.o, $(AIRPORT_SRCS)))
+AIRPORT_SCAN_MODE := $(BUILD_DIR)/$(AIRPORT_DIR)/scan-mode
 AIRPORT_FIRMWARE_C := $(BUILD_DIR)/$(AIRPORT_DIR)/QCAFirmwareData.c
 AIRPORT_OBJS += $(BUILD_DIR)/$(AIRPORT_DIR)/QCAFirmwareData.o
 AIRPORT_FW_DIR := ../firmware/ath10k/QCA9377/hw1.0
 AIRPORT_FW_IMAGE := $(AIRPORT_FW_DIR)/firmware-6.bin
 AIRPORT_BOARD_DATA := $(AIRPORT_FW_DIR)/board.bin
+AIRPORT_LENOVO_BOARD_DATA := $(AIRPORT_FW_DIR)/board-17aa-0901.bin
 
 BT_SRCS := \
 	$(BT_DIR)/QCABluetooth_info.c \
@@ -112,38 +127,61 @@ BT_NVM_130201_GF := $(BT_FW_SOURCE_DIR)/nvm_usb_00130201_gf.bin
 BT_NVM_190200 := $(BT_FW_SOURCE_DIR)/nvm_usb_00190200.bin
 
 AIRPORT_KEXT := $(BUILD_DIR)/AirportQCA.kext
+AIRPORT_EXEC := $(AIRPORT_KEXT)/Contents/MacOS/AirportQCA
+AIRPORT_PLIST := $(AIRPORT_KEXT)/Contents/Info.plist
+AIRPORT_NOTICE := $(AIRPORT_KEXT)/Contents/Resources/FIRMWARE-NOTICE.txt
+AIRPORT_FW_LICENSE := $(AIRPORT_KEXT)/Contents/Resources/FIRMWARE-LICENSE.txt
 BT_KEXT := $(BUILD_DIR)/QCABluetoothFirmware.kext
+BT_EXEC := $(BT_KEXT)/Contents/MacOS/QCABluetoothFirmware
+BT_PLIST := $(BT_KEXT)/Contents/Info.plist
+BT_RESOURCES := $(addprefix $(BT_KEXT)/Contents/Resources/,FIRMWARE-LICENSE.txt FIRMWARE-NOTICE.txt)
 
-.PHONY: all clean airport bluetooth verify
+.PHONY: all clean airport bluetooth verify force-scan-mode
 
 all: airport bluetooth verify
 
 # -------------------------------------------------------------
 # AirportQCA.kext
 # -------------------------------------------------------------
-airport: $(AIRPORT_KEXT)
+airport: $(AIRPORT_EXEC) $(AIRPORT_PLIST) $(AIRPORT_NOTICE) $(AIRPORT_FW_LICENSE)
 
-$(AIRPORT_KEXT): $(AIRPORT_OBJS)
+$(AIRPORT_EXEC): $(AIRPORT_OBJS)
 	@echo "==> Linking AirportQCA kernel binary..."
-	@mkdir -p $(AIRPORT_KEXT)/Contents/MacOS
-	@mkdir -p $(AIRPORT_KEXT)/Contents/Resources
-	$(CXX) $(LDFLAGS) $(AIRPORT_OBJS) -o $(AIRPORT_KEXT)/Contents/MacOS/AirportQCA
-	@cp $(AIRPORT_DIR)/Info.plist $(AIRPORT_KEXT)/Contents/Info.plist
-	@cp $(AIRPORT_FW_DIR)/notice_ath10k_firmware-6.txt $(AIRPORT_KEXT)/Contents/Resources/FIRMWARE-NOTICE.txt
-	@echo "==> Successfully built unsigned AirportQCA.kext"
-
-$(BUILD_DIR)/$(AIRPORT_DIR)/%.o: $(AIRPORT_DIR)/%.cpp
 	@mkdir -p $(dir $@)
-	$(CXX) $(KERNEL_CXXFLAGS) -I$(AIRPORT_DIR) -I$(AIRPORT_DIR)/include -I$(AIRPORT_DIR)/include/Apple80211 -I../source/itlwm/include -I../source/itlwm/AirportItlwm -c $< -o $@
+	$(CXX) $(LDFLAGS) $(AIRPORT_OBJS) -o $@
+	@printf '%s\n' "$(QCA_SCAN_TEST)" > $(AIRPORT_SCAN_MODE)
+
+$(AIRPORT_PLIST): $(AIRPORT_DIR)/Info.plist
+	@mkdir -p $(dir $@)
+	@cp $< $@
+
+$(AIRPORT_NOTICE): $(AIRPORT_FW_DIR)/notice_ath10k_firmware-6.txt
+	@mkdir -p $(dir $@)
+	@cp $< $@
+
+$(AIRPORT_FW_LICENSE): ../firmware/ath10k/LICENSE.QualcommAtheros_ath10k
+	@mkdir -p $(dir $@)
+	@cp $< $@
+
+$(BUILD_DIR)/$(AIRPORT_DIR)/%.o: $(AIRPORT_DIR)/%.cpp Makefile
+	@mkdir -p $(dir $@)
+	$(CXX) $(KERNEL_CXXFLAGS) $(QCA_SCAN_FLAGS) -MMD -MP -I$(AIRPORT_DIR) -I$(AIRPORT_DIR)/include -I$(AIRPORT_DIR)/include/Apple80211 -c $< -o $@
+
+ifneq ($(QCA_SCAN_TEST),$(shell cat $(AIRPORT_SCAN_MODE) 2>/dev/null))
+$(AIRPORT_OBJS) $(AIRPORT_EXEC): force-scan-mode
+endif
+
+-include $(AIRPORT_OBJS:.o=.d)
 
 $(BUILD_DIR)/$(AIRPORT_DIR)/%.o: $(AIRPORT_DIR)/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(KERNEL_CFLAGS) -I$(AIRPORT_DIR) -I$(AIRPORT_DIR)/include -c $< -o $@
 
-$(AIRPORT_FIRMWARE_C): $(AIRPORT_FW_IMAGE) $(AIRPORT_BOARD_DATA)
+$(AIRPORT_FIRMWARE_C): $(AIRPORT_FW_IMAGE) $(AIRPORT_BOARD_DATA) $(AIRPORT_LENOVO_BOARD_DATA) Makefile
 	@mkdir -p $(dir $@)
 	xxd -i -n qca9377_firmware_6_bin $(AIRPORT_FW_IMAGE) > $@.tmp
 	xxd -i -n qca9377_board_bin $(AIRPORT_BOARD_DATA) >> $@.tmp
+	xxd -i -n qca9377_board_17aa_0901_bin $(AIRPORT_LENOVO_BOARD_DATA) >> $@.tmp
 	mv $@.tmp $@
 
 $(BUILD_DIR)/$(AIRPORT_DIR)/QCAFirmwareData.o: $(AIRPORT_FIRMWARE_C)
@@ -153,21 +191,26 @@ $(BUILD_DIR)/$(AIRPORT_DIR)/QCAFirmwareData.o: $(AIRPORT_FIRMWARE_C)
 # -------------------------------------------------------------
 # QCABluetoothFirmware.kext
 # -------------------------------------------------------------
-bluetooth: $(BT_KEXT)
+bluetooth: $(BT_EXEC) $(BT_PLIST) $(BT_RESOURCES)
 
-$(BT_KEXT): $(BT_OBJS)
+$(BT_EXEC): $(BT_OBJS)
 	@echo "==> Linking QCABluetoothFirmware kernel binary..."
-	@mkdir -p $(BT_KEXT)/Contents/MacOS
-	@mkdir -p $(BT_KEXT)/Contents/Resources
-	$(CXX) $(LDFLAGS) $(BT_OBJS) -o $(BT_KEXT)/Contents/MacOS/QCABluetoothFirmware
-	@cp $(BT_DIR)/Info.plist $(BT_KEXT)/Contents/Info.plist
-	@cp $(BT_DIR)/FIRMWARE-LICENSE.txt $(BT_KEXT)/Contents/Resources/FIRMWARE-LICENSE.txt
-	@cp $(BT_DIR)/FIRMWARE-NOTICE.txt $(BT_KEXT)/Contents/Resources/FIRMWARE-NOTICE.txt
-	@echo "==> Successfully built unsigned QCABluetoothFirmware.kext"
-
-$(BUILD_DIR)/$(BT_DIR)/%.o: $(BT_DIR)/%.cpp
 	@mkdir -p $(dir $@)
-	$(CXX) $(KERNEL_CXXFLAGS) -I$(BT_DIR) -c $< -o $@
+	$(CXX) $(LDFLAGS) $(BT_OBJS) -o $@
+
+$(BT_PLIST): $(BT_DIR)/Info.plist
+	@mkdir -p $(dir $@)
+	@cp $< $@
+
+$(BT_KEXT)/Contents/Resources/%: $(BT_DIR)/%
+	@mkdir -p $(dir $@)
+	@cp $< $@
+
+$(BUILD_DIR)/$(BT_DIR)/%.o: $(BT_DIR)/%.cpp Makefile
+	@mkdir -p $(dir $@)
+	$(CXX) $(KERNEL_CXXFLAGS) -MMD -MP -I$(BT_DIR) -c $< -o $@
+
+-include $(BT_OBJS:.o=.d)
 
 $(BUILD_DIR)/$(BT_DIR)/%.o: $(BT_DIR)/%.c
 	@mkdir -p $(dir $@)
@@ -200,7 +243,7 @@ $(BUILD_DIR)/$(BT_DIR)/QCAFirmwareData.o: $(BT_FIRMWARE_C)
 # -------------------------------------------------------------
 # Verification against OpenCore requirements
 # -------------------------------------------------------------
-verify: $(AIRPORT_KEXT) $(BT_KEXT)
+verify: airport bluetooth
 	@echo "=========================================================="
 	@echo "Verifying Kext Bundles for OpenCore Compatibility"
 	@echo "=========================================================="

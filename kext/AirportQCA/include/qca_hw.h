@@ -73,12 +73,20 @@ struct ath10k_htc_hdr {
 #define ATH10K_HTC_FLAG_NEED_CREDIT_UPDATE  0x01
 #define ATH10K_HTC_FLAG_SEND_CREDIT_UPDATE  0x02
 
-/* HTC Endpoints */
+/* Firmware Feature Flags (enum ath10k_fw_features in ath10k core.h) */
+#define ATH10K_FW_FEATURE_IGNORE_OTP_RESULT 7
+
+/* HTC Endpoints (enum ath10k_htc_ep_id in ath10k htc.h) */
 enum ath10k_htc_ep_id {
     ATH10K_HTC_EP_0 = 0, /* Control */
-    ATH10K_HTC_EP_1 = 1, /* WMI Control */
-    ATH10K_HTC_EP_2 = 2, /* HTT Data */
-    ATH10K_HTC_EP_3 = 3, /* Diagnostics */
+    ATH10K_HTC_EP_1 = 1,
+    ATH10K_HTC_EP_2 = 2,
+    ATH10K_HTC_EP_3 = 3,
+    ATH10K_HTC_EP_4 = 4,
+    ATH10K_HTC_EP_5 = 5,
+    ATH10K_HTC_EP_6 = 6,
+    ATH10K_HTC_EP_7 = 7,
+    ATH10K_HTC_EP_8 = 8,
     ATH10K_HTC_EP_COUNT
 };
 

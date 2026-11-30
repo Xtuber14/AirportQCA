@@ -1,6 +1,11 @@
 #include "AirportQCAEthernetInterface.hpp"
 #include "AirportQCA.hpp"
+#include <net/if.h>
 #include <net/if_var.h>
+
+extern "C" bool qcaIONetworkSetInterfaceSubType(IONetworkInterface *iface, UInt32 subType)
+    __asm__("__ZN18IONetworkInterface19setInterfaceSubTypeEj");
+
 #define super IOEthernetInterface
 OSDefineMetaClassAndStructors(AirportQCAEthernetInterface, IOEthernetInterface)
 
@@ -14,15 +19,67 @@ bool AirportQCAEthernetInterface::initWithSkywalkInterface(IOEthernetController 
 
 IOReturn AirportQCAEthernetInterface::attachToDataLinkLayer(IOOptionBits options, void *parameter)
 {
-    IOReturn result = super::attachToDataLinkLayer(options, parameter);
-    if (result != kIOReturnSuccess || !fSkywalkInterface || !getIfnet()) return result;
-    AirportQCA *driver = OSDynamicCast(AirportQCA, getController());
-    result = driver ? driver->prepareSkywalkBSDInterface(getIfnet()) : kIOReturnNotReady;
-    if (result == kIOReturnSuccess) {
-        fSkywalkInterface->registerService();
-        fAttachedToSkywalk = true;
+    if (!qcaIONetworkSetInterfaceSubType(this, 3)) {
+        return kIOReturnNotReady;
     }
-    return result;
+
+    IOReturn result = super::attachToDataLinkLayer(options, parameter);
+    if (result != kIOReturnSuccess) {
+        return result;
+    }
+    if (!fSkywalkInterface || !getIfnet()) {
+        return kIOReturnNotReady;
+    }
+
+    AirportQCA *driver = OSDynamicCast(AirportQCA, getController());
+    if (!driver) {
+        return kIOReturnNotReady;
+    }
+
+    ifnet_t ifp = getIfnet();
+
+    UInt8 builtIn = 0;
+    OSData *builtInData = OSData::withBytes(&builtIn, sizeof(builtIn));
+    if (builtInData) {
+        fSkywalkInterface->setProperty("built-in", builtInData);
+        builtInData->release();
+    }
+
+    char ifName[IFNAMSIZ];
+    snprintf(ifName, sizeof(ifName), "%s%u", ifnet_name(ifp), ifnet_unit(ifp));
+    OSString *nameStr = OSString::withCString(ifName);
+    if (nameStr) {
+        fSkywalkInterface->setProperty("IOInterfaceName", nameStr);
+        nameStr->release();
+    }
+
+    OSNumber *unitNum = OSNumber::withNumber(ifnet_unit(ifp), 8);
+    if (unitNum) {
+        fSkywalkInterface->setProperty(kIOInterfaceUnit, unitNum);
+        unitNum->release();
+    }
+
+    OSString *prefixStr = OSString::withCString(ifnet_name(ifp));
+    if (prefixStr) {
+        fSkywalkInterface->setProperty(kIOInterfaceNamePrefix, prefixStr);
+        prefixStr->release();
+    }
+
+    IOEthernetAddress macAddr = {};
+    if (driver->getHardwareAddress(&macAddr) == kIOReturnSuccess) {
+        setProperty(kIOMACAddress, (void *)&macAddr, kIOEthernetAddressSize);
+    }
+
+    result = driver->prepareSkywalkBSDInterface(ifp);
+    if (result != kIOReturnSuccess) {
+        fAttachedToSkywalk = false;
+        super::detachFromDataLinkLayer(options, parameter);
+        return result;
+    }
+
+    fAttachedToSkywalk = true;
+    fSkywalkInterface->registerService();
+    return kIOReturnSuccess;
 }
 
 bool AirportQCAEthernetInterface::setLinkState(IO80211LinkState state)
