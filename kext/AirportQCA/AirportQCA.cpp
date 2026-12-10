@@ -7,22 +7,34 @@
 #include "QCAPCIProvider.hpp"
 #include <IOKit/network/IOOutputQueue.h>
 #include <IOKit/pwr_mgt/IOPM.h>
+#include <IOKit/pwr_mgt/IOPMpowerState.h>
 #include "AirportQCAInterface.hpp"
 #include "AirportQCAEthernetInterface.hpp"
 #include "hw/QCAPCIDevice.hpp"
+#include "hw/QCARsn.hpp"
+#include "hw/QCAScanChannels.hpp"
 #include "WCL/WCL.hpp"
 
 #define super IO80211Controller
 OSDefineMetaClassAndStructors(AirportQCA, IO80211Controller)
 
-#define kWatchDogPeriodMs 1000
+#define kWatchDogPeriodMs 250
+
+static IOPMPowerState sQCAPowerStates[kQCAPowerStateCount] = {
+    { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { kIOPMPowerStateVersion1, kIOPMPowerOn | kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }
+};
 
 static IOReturn qcaPrepareBSDInterface(OSObject *owner, void *arg0, void *, void *, void *)
 {
     AirportQCA *driver = OSDynamicCast(AirportQCA, owner);
-    return driver && driver->getSkywalkInterface()
-        ? driver->getSkywalkInterface()->prepareBSDInterface((ifnet_t)arg0, 0)
-        : kIOReturnNotReady;
+    IO80211WorkQueue *wq = driver ? driver->getWorkQueue() : nullptr;
+    if (!driver || !driver->getSkywalkInterface() || !wq || !wq->inGate() || wq->onThread()) {
+        qca_err("qcaPrepareBSDInterface rejected: driver=%p wq=%p inGate=%d onThread=%d",
+                driver, wq, wq ? wq->inGate() : 0, wq ? wq->onThread() : 0);
+        return kIOReturnNotReady;
+    }
+    return driver->getSkywalkInterface()->prepareBSDInterface((ifnet_t)arg0, 0);
 }
 
 static void qcaSetStartStage(IORegistryEntry *entry, const char *stage)
@@ -53,10 +65,27 @@ bool AirportQCA::init(OSDictionary *properties)
     fHalDevice = nullptr;
 
     fPowerState = kQCAPowerStateOff;
+    fCurrentLinkStatus = 0;
+    fInSetLinkStatus = false;
     fLinkActive = false;
+    fDriverAvailable = false;
+    fScanPending = false;
+    memcpy(fCountryCode, "US", 3);
+    fDiagScanReqCount = 0;
+    fDiagBeaconPostCount = 0;
+    fDiagScanDoneCount = 0;
     fChannel = 1;
     fRssi = -50;
     fNoise = -95;
+    memset(fConnectedBssid, 0, sizeof(fConnectedBssid));
+    memset(fConnectedSsid, 0, sizeof(fConnectedSsid));
+    fConnectedSsidLen = 0;
+    memset(fAssocRsnIE, 0, sizeof(fAssocRsnIE));
+    fAssocRsnIELen = 0;
+    fAuthLower = APPLE80211_AUTHTYPE_OPEN;
+    fAuthUpper = APPLE80211_AUTHTYPE_NONE;
+    memset(fTxPackets, 0, sizeof(fTxPackets));
+    memset(fRxPackets, 0, sizeof(fRxPackets));
 
 #ifdef IO80211FAMILY_V2
     fDriverLogPipe = nullptr;
@@ -203,6 +232,16 @@ bool AirportQCA::start(IOService *provider)
     }
 #endif
 
+#ifdef AIRPORT_WCL
+    UInt8 builtIn = 0;
+    OSData *builtInData = OSData::withBytes(&builtIn, sizeof(builtIn));
+    if (builtInData) {
+        setProperty("built-in", builtInData);
+        builtInData->release();
+    }
+    setProperty("DriverKitDriver", kOSBooleanFalse);
+#endif
+
     qcaSetStartStage(pciProvider, "super-start");
     if (!super::start(provider)) {
 #ifdef IO80211FAMILY_V2
@@ -250,16 +289,52 @@ bool AirportQCA::start(IOService *provider)
         return false;
     }
 
+    /* Attach hardware interrupt source (prefer MSI if advertised, else INTx)
+       BEFORE hal->init() so IOPCIFamily programs MSI capability 0x50 before
+       any target reset/bootloader handshake. */
+    int msiIntrIndex = -1;
+    int legacyIntrIndex = -1;
+    for (int index = 0; ; index++) {
+        int interruptType = 0;
+        if (fPciNub->getInterruptType(index, &interruptType) != kIOReturnSuccess)
+            break;
+        if (interruptType & kIOInterruptTypePCIMessaged) {
+            msiIntrIndex = index;
+            break;
+        }
+        if (legacyIntrIndex < 0) legacyIntrIndex = index;
+    }
+    int intrIndex = (msiIntrIndex >= 0) ? msiIntrIndex : legacyIntrIndex;
+    if (intrIndex >= 0) {
+        fInterruptSource = IOFilterInterruptEventSource::filterInterruptEventSource(
+            this,
+            &AirportQCA::interruptAction,
+            &AirportQCA::interruptFilter,
+            fPciNub,
+            intrIndex);
+        if (fInterruptSource && fWorkLoop->addEventSource(fInterruptSource) == kIOReturnSuccess) {
+            fInterruptSource->enable();
+            fPciNub->setProperty("QCAIrqMode", (msiIntrIndex >= 0) ? "msi" : "intx");
+            fPciNub->setProperty("QCAIrqIndex", (UInt64)intrIndex, 32);
+        } else {
+            OSSafeReleaseNULL(fInterruptSource);
+            fPciNub->setProperty("QCAIrqMode", "irq-setup-failed");
+        }
+    } else {
+        fPciNub->setProperty("QCAIrqMode", "none");
+    }
+
     qcaSetStartStage(pciProvider, "hal-init");
     /* Initialize hardware layer */
     auto *hal = new QCAPCIDevice();
+    fHalDevice = hal;
     if (!hal || !hal->init(fPciNub, this)) {
         qca_err("Failed to initialize QCAPCIDevice HAL");
+        fHalDevice = nullptr;
         if (hal) delete hal;
         stop(provider);
         return false;
     }
-    fHalDevice = hal;
     qcaSetStartStage(pciProvider, "hal-done");
 
     /* Keep the valid fallback until the HAL can read a provisioned address. */
@@ -273,13 +348,12 @@ bool AirportQCA::start(IOService *provider)
     qcaSetStartStage(pciProvider, "netif-init");
     /* Register the Tahoe Skywalk protocol and its BSD-facing Ethernet interface. */
     fNetIf = new AirportQCAInterface;
-    if (!fNetIf || !fNetIf->init()) {
+    if (!fNetIf || !fNetIf->initWithController(this)) {
         qca_err("Failed to initialize Tahoe infrastructure interface");
         OSSafeReleaseNULL(fNetIf);
         stop(provider);
         return false;
     }
-    fNetIf->setDriver(this);
     fNetIf->setInterfaceRole(1);
     fNetIf->setInterfaceId(1);
     if (!fNetIf->attach(this) || !attachInterface(fNetIf, this) ||
@@ -325,6 +399,7 @@ bool AirportQCA::start(IOService *provider)
     }
 
     setLinkStatus(kIONetworkLinkValid);
+    fHardwareReady = true;
     registerService();
     if (fBSDInterface) fBSDInterface->registerService();
     qcaSetStartStage(pciProvider, "registered");
@@ -335,6 +410,16 @@ bool AirportQCA::start(IOService *provider)
 
 void AirportQCA::stop(IOService *provider)
 {
+    fHardwareReady = false;
+#ifdef IO80211FAMILY_V2
+    if (fDriverAvailable && fNetIf) {
+        postDriverAvailability(false);
+    }
+#endif
+    if (fSleepState.pmInitialized) {
+        PMstop();
+        fSleepState.pmInitialized = false;
+    }
     if (fWatchdogTimer) {
         fWatchdogTimer->cancelTimeout();
         if (fWorkLoop) fWorkLoop->removeEventSource(fWatchdogTimer);
@@ -423,6 +508,11 @@ bool AirportQCA::configureInterface(IONetworkInterface *netif)
 IOReturn AirportQCA::enable(IONetworkInterface *netif)
 {
     qca_info("enable adapter interface");
+    fPowerState = kQCAPowerStateOn;
+    if (fSleepState.suspended) {
+        fSleepState.recordEnableWhileSuspended();
+        return kIOReturnSuccess;
+    }
     if (fHalDevice) {
         static_cast<QCAPCIDevice*>(fHalDevice)->start();
     }
@@ -430,12 +520,31 @@ IOReturn AirportQCA::enable(IONetworkInterface *netif)
      * until the station association path confirms a peer is actually joined. */
     setLinkStatus(kIONetworkLinkValid);
     fLinkActive = false;
+#ifdef IO80211FAMILY_V2
+    if (!fDriverAvailable) {
+        postDriverAvailability(true);
+    }
+#endif
     return kIOReturnSuccess;
 }
 
 IOReturn AirportQCA::disable(IONetworkInterface *netif)
 {
     qca_info("disable adapter interface");
+    fPowerState = kQCAPowerStateOff;
+    fScanPending = false;
+    if (fSleepState.suspended) {
+        fSleepState.recordDisableWhileSuspended();
+        setLinkStatus(kIONetworkLinkValid);
+        fLinkActive = false;
+        return kIOReturnSuccess;
+    }
+    abortScan();
+#ifdef IO80211FAMILY_V2
+    if (fDriverAvailable) {
+        postDriverAvailability(false);
+    }
+#endif
     if (fHalDevice) {
         static_cast<QCAPCIDevice*>(fHalDevice)->stop();
     }
@@ -459,8 +568,24 @@ IOReturn AirportQCA::setHardwareAddress(const void *addr, UInt32 addrBytes)
     uint8_t bits = 0;
     for (unsigned i = 0; i < addrBytes; ++i) bits |= bytes[i];
     if (!bits || (bytes[0] & 1)) return kIOReturnBadArgument;
-    memcpy(fMacAddress.bytes, bytes, sizeof(fMacAddress.bytes));
-    return kIOReturnSuccess;
+    auto applyAddress = [](OSObject *owner, void *address, void *, void *, void *) -> IOReturn {
+        auto *self = static_cast<AirportQCA *>(owner);
+        memcpy(self->fMacAddress.bytes, address, sizeof(self->fMacAddress.bytes));
+        if (self->fBSDInterface) {
+            self->fBSDInterface->setProperty(kIOMACAddress, self->fMacAddress.bytes,
+                                             sizeof(self->fMacAddress.bytes));
+            if (ifnet_t ifp = self->fBSDInterface->getIfnet()) {
+                ifnet_set_lladdr(ifp, self->fMacAddress.bytes, sizeof(self->fMacAddress.bytes));
+            }
+        }
+        return kIOReturnSuccess;
+    };
+#if QCA_NATIVE_JOIN_TEST
+    if (fCommandGate) {
+        return fCommandGate->runAction(applyAddress, const_cast<void *>(addr));
+    }
+#endif
+    return applyAddress(this, const_cast<void *>(addr), nullptr, nullptr, nullptr);
 }
 #endif
 
@@ -477,9 +602,12 @@ IOReturn AirportQCA::setHardwareAddress(const IOEthernetAddress *addrP)
 UInt32 AirportQCA::outputPacket(mbuf_t m, void *param)
 {
     if (!m) return 0;
-    if (fHalDevice && fLinkActive) {
+    if (!fSleepState.suspended && fHalDevice && fLinkActive) {
         UInt32 result = static_cast<QCAPCIDevice*>(fHalDevice)->transmitPacket(m);
-        if (result == kIOReturnOutputSuccess) return result;
+        if (result == kIOReturnOutputSuccess) {
+            ++fTxPackets[0];
+            return result;
+        }
         freePacket(m);
         return kIOReturnOutputDropped;
     }
@@ -491,7 +619,7 @@ UInt32 AirportQCA::outputPacket(mbuf_t m, void *param)
 int AirportQCA::outputRaw80211Packet(IO80211Interface *interface, mbuf_t m)
 {
     if (!m) return 0;
-    if (fHalDevice) {
+    if (!fSleepState.suspended && fHalDevice) {
         return static_cast<QCAPCIDevice*>(fHalDevice)->transmitRaw80211(m);
     }
     freePacket(m);
@@ -505,6 +633,26 @@ bool AirportQCA::useAppleRSNSupplicant(IO80211Interface *interface)
 }
 #endif
 
+static void fillCardCapabilities(apple80211_capability_data *d)
+{
+    memset(d, 0, sizeof(*d));
+    d->version = APPLE80211_VERSION;
+    d->capabilities[0] = (1 << APPLE80211_CAP_WEP) | (1 << APPLE80211_CAP_TKIP) |
+        (1 << APPLE80211_CAP_AES_CCM) | (1 << APPLE80211_CAP_IBSS) | (1 << APPLE80211_CAP_PMGT);
+    d->capabilities[1] = (1 << (APPLE80211_CAP_TXPMGT - 8)) |
+        (1 << (APPLE80211_CAP_SHSLOT - 8)) | (1 << (APPLE80211_CAP_SHPREAMBLE - 8)) |
+        (1 << (APPLE80211_CAP_MONITOR - 8)) | (1 << (APPLE80211_CAP_TKIPMIC - 8)) |
+        (1 << (APPLE80211_CAP_WPA1 - 8)) | (1 << (APPLE80211_CAP_WPA2 - 8)) |
+        (1 << (APPLE80211_CAP_WPA - 8));
+    d->capabilities[2] = (1 << (APPLE80211_CAP_BURST - 16)) |
+        (1 << (APPLE80211_CAP_WME - 16)) | (1 << (APPLE80211_CAP_SHORT_GI_40MHZ - 16)) |
+        (1 << (APPLE80211_CAP_SHORT_GI_20MHZ - 16));
+#ifdef AIRPORT_WCL
+    // Apple80211Scan checks capability byte 5, bit 6 before waiting for ScanDone.
+    d->capabilities[5] |= 0x40;
+#endif
+}
+
 SInt32 AirportQCA::dispatchApple80211Request(unsigned int request_type, int request_number,
                                              void *data, UInt32 requestedChannel)
 {
@@ -513,35 +661,9 @@ SInt32 AirportQCA::dispatchApple80211Request(unsigned int request_type, int requ
     }
 
     switch (request_number) {
-        case APPLE80211_IOC_CARD_CAPABILITIES: {
-            if (data) {
-                auto *cap = (apple80211_capability_data*)data;
-                memset(cap, 0, sizeof(*cap));
-                cap->version = APPLE80211_VERSION;
-                /* Bit-index capabilities: byte[n] sets bit (cap_index - 8*n) */
-                cap->capabilities[0] =
-                    (1 << APPLE80211_CAP_WEP) |       /* 0 */
-                    (1 << APPLE80211_CAP_TKIP) |      /* 1 */
-                    (1 << APPLE80211_CAP_AES_CCM) |   /* 3 */
-                    (1 << APPLE80211_CAP_IBSS) |      /* 5 */
-                    (1 << APPLE80211_CAP_PMGT);       /* 6 */
-                cap->capabilities[1] =
-                    (1 << (APPLE80211_CAP_TXPMGT - 8)) |       /* 8 */
-                    (1 << (APPLE80211_CAP_SHSLOT - 8)) |       /* 9 */
-                    (1 << (APPLE80211_CAP_SHPREAMBLE - 8)) |   /* 10 */
-                    (1 << (APPLE80211_CAP_MONITOR - 8)) |      /* 11 */
-                    (1 << (APPLE80211_CAP_TKIPMIC - 8)) |      /* 12 */
-                    (1 << (APPLE80211_CAP_WPA1 - 8)) |         /* 13 */
-                    (1 << (APPLE80211_CAP_WPA2 - 8)) |         /* 14 */
-                    (1 << (APPLE80211_CAP_WPA - 8));           /* 15 */
-                cap->capabilities[2] =
-                    (1 << (APPLE80211_CAP_BURST - 8*2)) |          /* 16 */
-                    (1 << (APPLE80211_CAP_WME - 8*2)) |            /* 17 */
-                    (1 << (APPLE80211_CAP_SHORT_GI_40MHZ - 8*2)) | /* 18 */
-                    (1 << (APPLE80211_CAP_SHORT_GI_20MHZ - 8*2));  /* 19 */
-            }
+        case APPLE80211_IOC_CARD_CAPABILITIES:
+            if (data) fillCardCapabilities(static_cast<apple80211_capability_data *>(data));
             return kIOReturnSuccess;
-        }
 
         case APPLE80211_IOC_PHY_MODE: {
             if (data && request_type == SIOCGA80211) {
@@ -550,7 +672,14 @@ SInt32 AirportQCA::dispatchApple80211Request(unsigned int request_type, int requ
                 phy->phy_mode = APPLE80211_MODE_11A | APPLE80211_MODE_11B |
                                 APPLE80211_MODE_11G | APPLE80211_MODE_11N |
                                 APPLE80211_MODE_11AC;
-                phy->active_phy_mode = APPLE80211_MODE_11AC;
+                if (fLinkActive) {
+                    phy->active_phy_mode = fLinkIsVht
+                        ? APPLE80211_MODE_11AC
+                        : (fLinkIsHt ? APPLE80211_MODE_11N
+                                     : (fChannel > 14 ? APPLE80211_MODE_11A : APPLE80211_MODE_11G));
+                } else {
+                    phy->active_phy_mode = APPLE80211_MODE_11AC;
+                }
             }
             return kIOReturnSuccess;
         }
@@ -597,11 +726,16 @@ SInt32 AirportQCA::dispatchApple80211Request(unsigned int request_type, int requ
                     chan->version = APPLE80211_VERSION;
                     chan->channel.version = APPLE80211_VERSION;
                     chan->channel.channel = fChannel;
-                    chan->channel.flags = APPLE80211_C_FLAG_20MHZ |
+                    const uint32_t bwFlag = (fLinkActive && fLinkBwMHz >= 80)
+                        ? APPLE80211_C_FLAG_80MHZ
+                        : ((fLinkActive && fLinkBwMHz >= 40) ? APPLE80211_C_FLAG_40MHZ : APPLE80211_C_FLAG_20MHZ);
+                    chan->channel.flags = bwFlag |
                         ((fChannel > 14) ? APPLE80211_C_FLAG_5GHZ : APPLE80211_C_FLAG_2GHZ);
                 } else {
                     fChannel = chan->channel.channel;
-                    if (fHalDevice) static_cast<QCAPCIDevice*>(fHalDevice)->setChannel(fChannel);
+                    if (!fSleepState.suspended && fHalDevice) {
+                        static_cast<QCAPCIDevice*>(fHalDevice)->setChannel(fChannel);
+                    }
                 }
             }
             return kIOReturnSuccess;
@@ -624,6 +758,8 @@ SInt32 AirportQCA::dispatchApple80211Request(unsigned int request_type, int requ
                     pwr->num_radios = 1;
                     pwr->power_state[0] = (fPowerState == kQCAPowerStateOn)
                                            ? APPLE80211_POWER_ON : APPLE80211_POWER_OFF;
+                } else {
+                    interfaceSetPower(pwr->power_state[0] != APPLE80211_POWER_OFF);
                 }
             }
             return kIOReturnSuccess;
@@ -632,8 +768,16 @@ SInt32 AirportQCA::dispatchApple80211Request(unsigned int request_type, int requ
         case APPLE80211_IOC_SSID: {
             if (data && request_type == SIOCGA80211) {
                 auto *ssid = (apple80211_ssid_data*)data;
+                memset(ssid, 0, sizeof(*ssid));
                 ssid->version = APPLE80211_VERSION;
-                ssid->ssid_len = 0; /* populated once associated */
+                if (fLinkActive && fConnectedSsidLen) {
+                    const u32 len = fConnectedSsidLen <= sizeof(ssid->ssid_bytes)
+                        ? fConnectedSsidLen : sizeof(ssid->ssid_bytes);
+                    ssid->ssid_len = len;
+                    memcpy(ssid->ssid_bytes, fConnectedSsid, len);
+                    return kIOReturnSuccess;
+                }
+                return kIOReturnNotReady;
             }
             return kIOReturnSuccess;
         }
@@ -641,8 +785,13 @@ SInt32 AirportQCA::dispatchApple80211Request(unsigned int request_type, int requ
         case APPLE80211_IOC_BSSID: {
             if (data && request_type == SIOCGA80211) {
                 auto *bssid = (apple80211_bssid_data*)data;
+                memset(bssid, 0, sizeof(*bssid));
                 bssid->version = APPLE80211_VERSION;
-                memset(&bssid->bssid, 0, sizeof(bssid->bssid));
+                if (fLinkActive) {
+                    memcpy(bssid->bssid.octet, fConnectedBssid, sizeof(fConnectedBssid));
+                    return kIOReturnSuccess;
+                }
+                return kIOReturnNotReady;
             }
             return kIOReturnSuccess;
         }
@@ -652,23 +801,16 @@ SInt32 AirportQCA::dispatchApple80211Request(unsigned int request_type, int requ
                 auto *sc = (apple80211_sup_channel_data*)data;
                 sc->version = APPLE80211_VERSION;
                 sc->num_channels = 0;
-                /* 2.4 GHz channels 1-11 */
-                for (uint32_t i = 1; i <= 11; i++) {
-                    sc->supported_channels[sc->num_channels].version = APPLE80211_VERSION;
-                    sc->supported_channels[sc->num_channels].channel = i;
-                    sc->supported_channels[sc->num_channels].flags =
-                        APPLE80211_C_FLAG_2GHZ | APPLE80211_C_FLAG_20MHZ | APPLE80211_C_FLAG_ACTIVE;
-                    sc->num_channels++;
-                }
-                /* 5 GHz channels */
-                static const uint32_t chan5g[] = {36,40,44,48, 52,56,60,64, 100,104,108,112,116,
-                                                  120,124,128,132,136,140,149,153,157,161,165};
-                for (uint32_t j = 0; j < sizeof(chan5g)/sizeof(chan5g[0]); j++) {
-                    sc->supported_channels[sc->num_channels].version = APPLE80211_VERSION;
-                    sc->supported_channels[sc->num_channels].channel = chan5g[j];
-                    sc->supported_channels[sc->num_channels].flags =
-                        APPLE80211_C_FLAG_5GHZ | APPLE80211_C_FLAG_20MHZ | APPLE80211_C_FLAG_ACTIVE;
-                    sc->num_channels++;
+                for (uint8_t channel : QCAScanChannels::kAdvertisedChannels) {
+                    auto &entry = sc->supported_channels[sc->num_channels++];
+                    entry.version = APPLE80211_VERSION;
+                    entry.channel = channel;
+                    const bool fiveGHz = QCAScanChannels::is5GHzChannel(channel);
+                    const bool dfs = QCAScanChannels::isDfsChannel5G(channel);
+                    entry.flags = APPLE80211_C_FLAG_20MHZ |
+                        (fiveGHz ? (APPLE80211_C_FLAG_5GHZ | APPLE80211_C_FLAG_40MHZ) : APPLE80211_C_FLAG_2GHZ) |
+                        ((fiveGHz && QCAScanChannels::vht80CenterChannel(channel) != 0) ? APPLE80211_C_FLAG_80MHZ : 0U) |
+                        (dfs ? APPLE80211_C_FLAG_DFS : APPLE80211_C_FLAG_ACTIVE);
                 }
             }
             return kIOReturnSuccess;
@@ -716,8 +858,33 @@ SInt32 AirportQCA::dispatchApple80211Request(unsigned int request_type, int requ
             if (data && request_type == SIOCGA80211) {
                 auto *auth = (apple80211_authtype_data*)data;
                 auth->version = APPLE80211_VERSION;
-                auth->authtype_lower = APPLE80211_AUTHTYPE_OPEN;
-                auth->authtype_upper = APPLE80211_AUTHTYPE_NONE;
+                auth->authtype_lower = fAuthLower;
+                auth->authtype_upper = fAuthUpper;
+            }
+            return kIOReturnSuccess;
+        }
+
+        case APPLE80211_IOC_RSN_IE: {
+            if (data && request_type == SIOCGA80211) {
+                auto *rsn = (apple80211_rsn_ie_data*)data;
+                memset(rsn, 0, sizeof(*rsn));
+                rsn->version = APPLE80211_VERSION;
+                if (fLinkActive && fAssocRsnIELen && fAssocRsnIELen <= sizeof(rsn->ie)) {
+                    rsn->len = fAssocRsnIELen;
+                    memcpy(rsn->ie, fAssocRsnIE, fAssocRsnIELen);
+                    return kIOReturnSuccess;
+                }
+                return kIOReturnNotReady;
+            }
+            return kIOReturnSuccess;
+        }
+
+        case APPLE80211_IOC_RATE: {
+            if (data && request_type == SIOCGA80211) {
+                auto *rate = (apple80211_rate_data*)data;
+                rate->version = APPLE80211_VERSION;
+                rate->num_radios = 1;
+                rate->rate[0] = fLinkActive ? fLinkRateMbps : 0;
             }
             return kIOReturnSuccess;
         }
@@ -751,50 +918,71 @@ SInt32 AirportQCA::dispatchApple80211Request(unsigned int request_type, int requ
             return kIOReturnSuccess;
         }
 
-        case APPLE80211_IOC_RATE: {
-            if (data && request_type == SIOCGA80211) {
-                auto *rate = (apple80211_rate_data*)data;
-                rate->version = APPLE80211_VERSION;
-                rate->num_radios = 1;
-                rate->rate[0] = 433; /* 433 Mbps MCS9 VHT80 1SS */
-            }
-            return kIOReturnSuccess;
-        }
-
         case APPLE80211_IOC_MCS_INDEX_SET:
         case APPLE80211_IOC_ROAM_THRESH:
         case APPLE80211_IOC_INT_MIT: {
             return kIOReturnSuccess;
         }
 
-        case APPLE80211_IOC_SCAN_REQ: {
-            qca_info("apple80211Request: SCAN_REQ");
-            if (!fHalDevice) return kIOReturnNotReady;
-            return static_cast<QCAPCIDevice*>(fHalDevice)->startScan() == 0
-                ? kIOReturnSuccess : kIOReturnIOError;
-        }
+        case APPLE80211_IOC_SCAN_REQ:
+            return requestScan(nullptr);
 
         case APPLE80211_IOC_ASSOCIATE: {
             qca_info("apple80211Request: ASSOCIATE");
             if (!data || !fHalDevice) return kIOReturnNotReady;
-            return static_cast<QCAPCIDevice*>(fHalDevice)->associate(
-                (apple80211_assoc_data*)data, requestedChannel ? requestedChannel : fChannel) == 0
+            const auto *assoc = static_cast<const apple80211_assoc_data *>(data);
+            fAuthLower = assoc->ad_auth_lower;
+            fAuthUpper = assoc->ad_auth_upper;
+#if QCA_NATIVE_JOIN_TEST
+            return fCommandGate
+                ? fCommandGate->runAction(stationJoinAction, data, &requestedChannel)
+                : kIOReturnNotReady;
+#elif defined(AIRPORT_WCL)
+            // The native join state machine must handle authentication and
+            // association before sending any station VDEV/peer operations.
+            static_cast<QCAPCIDevice *>(fHalDevice)->setDiagStr("QCAJoinState", "native-association-unimplemented");
+            return kIOReturnUnsupported;
+#else
+            return static_cast<QCAPCIDevice *>(fHalDevice)->associate(
+                static_cast<apple80211_assoc_data *>(data), requestedChannel ? requestedChannel : fChannel) == 0
                 ? kIOReturnSuccess : kIOReturnIOError;
+#endif
         }
 
         case APPLE80211_IOC_DISASSOCIATE: {
             qca_info("apple80211Request: DISASSOCIATE");
-            if (fHalDevice) {
+            const bool wasActive = fLinkActive;
+            u8 prevBssid[6] = {};
+            memcpy(prevBssid, fConnectedBssid, sizeof(prevBssid));
+            fLinkActive = false;
+            fLinkRateMbps = 54;
+            fLinkIsHt = false;
+            fLinkIsVht = false;
+            fLinkMaxMcs = 0;
+            fLinkBwMHz = 20;
+            memset(fConnectedBssid, 0, sizeof(fConnectedBssid));
+            memset(fConnectedSsid, 0, sizeof(fConnectedSsid));
+            fConnectedSsidLen = 0;
+            fAssocRsnIELen = 0;
+            memset(fAssocRsnIE, 0, sizeof(fAssocRsnIE));
+            if (!fSleepState.suspended && fHalDevice) {
                 static_cast<QCAPCIDevice*>(fHalDevice)->disassociate();
             }
+            if (fNetIf) {
+#ifdef IO80211FAMILY_V2
+                fNetIf->setDataPathState(false);
+#endif
+                if (wasActive) {
+                    fNetIf->onDisconnect(prevBssid, 3, false, kIOReturnSuccess, false);
+                }
+            }
             setLinkStatus(kIONetworkLinkValid);
-            fLinkActive = false;
             return kIOReturnSuccess;
         }
 
         case APPLE80211_IOC_CIPHER_KEY: {
             qca_info("apple80211Request: CIPHER_KEY (installing AES/TKIP key)");
-            if (data && fHalDevice) {
+            if (!fSleepState.suspended && data && fHalDevice) {
                 auto *key = (apple80211_key*)data;
                 static_cast<QCAPCIDevice*>(fHalDevice)->installKey(key);
             }
@@ -851,33 +1039,283 @@ bool AirportQCA::createMediumTables(const IONetworkMedium **primary)
 
 bool AirportQCA::setLinkStatus(UInt32 status, const IONetworkMedium *activeMedium, UInt64 speed, OSData *data)
 {
+    if (status == fCurrentLinkStatus && !activeMedium && !speed && !data) {
+        return true;
+    }
     bool result = super::setLinkStatus(status, activeMedium, speed, data);
-    if (fNetIf) {
+    fCurrentLinkStatus = status;
+    if (!fInSetLinkStatus) {
+        fInSetLinkStatus = true;
         bool active = (status & kIONetworkLinkActive) != 0;
-        fNetIf->setLinkState(active ? kIO80211NetworkLinkUp : kIO80211NetworkLinkDown, 0, false, 30, 0);
-        if (fBSDInterface) fBSDInterface->setLinkState(active ? kIO80211NetworkLinkUp : kIO80211NetworkLinkDown);
+#ifndef AIRPORT_WCL
+        /* On Tahoe WCL, IO80211InfraInterface::setLinkStateInternal calls back
+           into controller->setLinkStatus(); calling fNetIf->setLinkState() here
+           creates infinite mutual recursion and a kernel stack double fault. */
+        if (fNetIf) {
+            fNetIf->setLinkState(active ? kIO80211NetworkLinkUp : kIO80211NetworkLinkDown, 0, false, 30, 0);
+        }
+#endif
+        if (fBSDInterface) {
+            fBSDInterface->setLinkState(active ? kIO80211NetworkLinkUp : kIO80211NetworkLinkDown);
+        }
+        fInSetLinkStatus = false;
     }
     return result;
 }
 
+bool AirportQCA::interruptFilter(OSObject *owner, IOFilterInterruptEventSource *src)
+{
+    AirportQCA *that = OSDynamicCast(AirportQCA, owner);
+    if (!that || !that->fHalDevice) return false;
+    return static_cast<QCAPCIDevice *>(that->fHalDevice)->filterInterrupt();
+}
+
+void AirportQCA::interruptAction(OSObject *owner, IOInterruptEventSource *src, int count)
+{
+    AirportQCA *that = OSDynamicCast(AirportQCA, owner);
+    if (that) that->handleHardwareInterrupt();
+}
+
+void AirportQCA::handleHardwareInterrupt()
+{
+    if (fHalDevice) {
+        static_cast<QCAPCIDevice *>(fHalDevice)->handleInterrupt();
+    }
+}
+
 void AirportQCA::watchdogAction(IOTimerEventSource *timer)
 {
+    if (fSleepState.suspended) return;
     if (fHalDevice) {
         static_cast<QCAPCIDevice*>(fHalDevice)->watchdogCheck();
     }
-    if (fWatchdogTimer) {
+    if (!fSleepState.suspended && fWatchdogTimer) {
         fWatchdogTimer->setTimeoutMS(kWatchDogPeriodMs);
     }
 }
 
-void AirportQCA::notifyScanComplete()
+IOReturn AirportQCA::requestScan(const u8 *channels)
 {
-    if (fNetIf) fNetIf->postMessage(APPLE80211_M_SCAN_DONE, nullptr, 0, false);
+    return fCommandGate
+        ? fCommandGate->runAction(scanAction, const_cast<u8 *>(channels))
+        : kIOReturnNotReady;
+}
+
+IOReturn AirportQCA::abortScan()
+{
+    bool abort = true;
+    return fCommandGate
+        ? fCommandGate->runAction(scanAction, nullptr, &abort)
+        : kIOReturnNotReady;
+}
+
+IOReturn AirportQCA::scanAction(OSObject *owner, void *channels, void *abort, void *, void *)
+{
+    auto *self = static_cast<AirportQCA *>(owner);
+    auto *hal = static_cast<QCAPCIDevice *>(self->fHalDevice);
+    if (abort) {
+        if (!self->fScanPending) return kIOReturnSuccess;
+        if (self->fSleepState.suspended || !hal) {
+            self->notifyScanComplete(kIOReturnAborted);
+            return kIOReturnSuccess;
+        }
+        return hal->abortScan();
+    }
+    if (self->fSleepState.suspended || !hal) return kIOReturnNotReady;
+    if (self->fScanPending) return kIOReturnBusy;
+    hal->setDiagProp("QCAScanReqCount", ++self->fDiagScanReqCount);
+    const IOReturn result = hal->startScan(static_cast<const u8 *>(channels));
+    self->fScanPending = result == kIOReturnSuccess;
+    return result;
+}
+
+#if QCA_NATIVE_JOIN_TEST
+IOReturn AirportQCA::stationJoinAction(OSObject *owner, void *request, void *channel, void *, void *)
+{
+    auto *self = static_cast<AirportQCA *>(owner);
+    auto *hal = static_cast<QCAPCIDevice *>(self->fHalDevice);
+    if (self->fSleepState.suspended || !hal) {
+        if (!request && self->fNetIf) {
+            return self->postMessage(self->fNetIf, AirportWCL::JoinAbortComplete, nullptr, 0, true);
+        }
+        return kIOReturnNotReady;
+    }
+    if (request && channel) {
+        return hal->beginStationJoin(*static_cast<const apple80211_assoc_data *>(request),
+                                     *static_cast<const UInt32 *>(channel), self->fMacAddress.bytes);
+    }
+    const IOReturn status = hal->abortStationJoin();
+    if (status == kIOReturnNotFound && self->fNetIf)
+        return self->postMessage(self->fNetIf, AirportWCL::JoinAbortComplete, nullptr, 0, true);
+    return status;
+}
+
+IOReturn AirportQCA::abortStationJoin()
+{
+    return fCommandGate ? fCommandGate->runAction(stationJoinAction) : kIOReturnNotReady;
+}
+
+void AirportQCA::notifyStationAssociated(const u8 *bssid, const u8 *rsnIE, u16 rsnLen)
+{
+    fAssocRsnIELen = 0;
+    memset(fAssocRsnIE, 0, sizeof(fAssocRsnIE));
+    if (rsnIE && rsnLen && rsnLen <= sizeof(fAssocRsnIE)) {
+        fAssocRsnIELen = rsnLen;
+        memcpy(fAssocRsnIE, rsnIE, rsnLen);
+    }
+    if (fNetIf && bssid) {
+        fNetIf->onAssocComplete(bssid, kIOReturnSuccess, 0);
+    }
+}
+
+void AirportQCA::notifyStationConnected(const u8 *bssid, const u8 *ssid, u32 ssidLength, u32 channel,
+                                        u32 linkRateMbps, bool isHt, bool isVht, u8 maxMcs, u8 bwMHz)
+{
+    if (!bssid || !ssid || !ssidLength || ssidLength > sizeof(fConnectedSsid)) return;
+    memcpy(fConnectedBssid, bssid, sizeof(fConnectedBssid));
+    memcpy(fConnectedSsid, ssid, ssidLength);
+    fConnectedSsidLen = ssidLength;
+    fChannel = channel;
+    fLinkRateMbps = linkRateMbps ? linkRateMbps : 54;
+    fLinkIsHt = isHt;
+    fLinkIsVht = isVht;
+    fLinkMaxMcs = maxMcs;
+    fLinkBwMHz = bwMHz ? bwMHz : 20;
+    fLinkActive = true;
+
+    if (fNetIf) {
+        fNetIf->setCurrentApAddress(reinterpret_cast<ether_addr *>(fConnectedBssid));
+        fNetIf->onConnectComplete(bssid, ssid, ssidLength, channel, fRssi);
+        fNetIf->setDataPathState(true);
+    }
+    setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, getSelectedMedium(),
+                  static_cast<UInt64>(fLinkRateMbps) * 1000000ULL);
+    if (fHalDevice) {
+        static_cast<QCAPCIDevice *>(fHalDevice)->setDiagProp("QCAJoinResultPostStatus", 0);
+    }
+}
+
+void AirportQCA::notifyStationDisconnected(const u8 *bssid, u16 reason, bool unexpected)
+{
+    const bool wasActive = fLinkActive;
+    fLinkActive = false;
+    fLinkRateMbps = 54;
+    fLinkIsHt = false;
+    fLinkIsVht = false;
+    fLinkMaxMcs = 0;
+    fLinkBwMHz = 20;
+    memset(fConnectedBssid, 0, sizeof(fConnectedBssid));
+    memset(fConnectedSsid, 0, sizeof(fConnectedSsid));
+    fConnectedSsidLen = 0;
+    fAssocRsnIELen = 0;
+    memset(fAssocRsnIE, 0, sizeof(fAssocRsnIE));
+    if (fNetIf) {
+        fNetIf->setDataPathState(false);
+        if (wasActive || unexpected) {
+            fNetIf->onDisconnect(bssid, reason, unexpected, kIOReturnOffline, false);
+        }
+    }
+    setLinkStatus(kIONetworkLinkValid);
+}
+
+void AirportQCA::notifyStationJoinResult(IOReturn status, const u8 *bssid, bool aborted)
+{
+    if (!fNetIf) return;
+    auto *hal = static_cast<QCAPCIDevice *>(fHalDevice);
+    if (status != kIOReturnSuccess && fLinkActive) {
+        notifyStationDisconnected(bssid, 3, false);
+        return;
+    }
+    const IOReturn posted = fNetIf->onDisconnect(bssid, 0, false, status, aborted);
+    if (hal) hal->setDiagProp("QCAJoinResultPostStatus", static_cast<u32>(posted));
+}
+
+void AirportQCA::deliverRxPacket(const uint8_t *ethFrame, size_t ethLength)
+{
+    if (!fLinkActive || !fBSDInterface || !ethFrame || ethLength < 14 || ethLength > 1600)
+        return;
+    mbuf_t m = allocatePacket(static_cast<UInt32>(ethLength));
+    if (!m) return;
+    if (mbuf_len(m) >= ethLength && !mbuf_next(m)) {
+        memcpy(mbuf_data(m), ethFrame, ethLength);
+    } else if (mbuf_copyback(m, 0, ethLength, ethFrame, MBUF_DONTWAIT) != 0) {
+        freePacket(m);
+        return;
+    }
+    ++fRxPackets[0];
+    fBSDInterface->inputPacket(m, static_cast<UInt32>(ethLength));
+}
+
+IOReturn AirportQCA::copyExtendedBssInfo(void *data, size_t capacity)
+{
+    if (!data || capacity < 0x214) return kIOReturnBadArgument;
+    if (!fLinkActive) return kIOReturnNotReady;
+    bzero(data, 0x214);
+    auto *bytes = static_cast<uint8_t *>(data);
+
+    apple80211_rate_set_data rates = {};
+    rates.version = APPLE80211_VERSION;
+    static constexpr uint8_t kRates[] = {1, 2, 5, 11, 6, 9, 12, 18, 24, 36, 48, 54};
+    const size_t rateOffset = (fChannel > 14) ? 4U : 0U;
+    rates.num_rates = static_cast<u16>(sizeof(kRates) - rateOffset);
+    for (u16 i = 0; i < rates.num_rates; ++i) {
+        rates.rates[i].version = APPLE80211_VERSION;
+        rates.rates[i].rate = kRates[rateOffset + i];
+    }
+    memcpy(bytes, &rates, sizeof(rates));
+
+    apple80211_mcs_index_set_data mcs = {};
+    mcs.version = APPLE80211_VERSION;
+    if (fLinkIsHt) {
+        mcs.mcs_set_map[0] = 0xff;
+    }
+    memcpy(bytes + 0xbc, &mcs, sizeof(mcs));
+
+    apple80211_vht_mcs_index_set_data vht = {};
+    vht.version = APPLE80211_VERSION;
+    vht.mcs_map = fLinkIsVht ? 0xfffe : 0xffff;
+    memcpy(bytes + 0xcc, &vht, sizeof(vht));
+
+    uint32_t heVersion = APPLE80211_VERSION;
+    uint16_t heMap = 0xffff;
+    memcpy(bytes + 0xd4, &heVersion, sizeof(heVersion));
+    memcpy(bytes + 0xd8, &heMap, sizeof(heMap));
+
+    if (fAssocRsnIELen && fAssocRsnIELen <= 0x214 - 0x113) {
+        memcpy(bytes + 0x113, fAssocRsnIE, fAssocRsnIELen);
+    }
+    return kIOReturnSuccess;
+}
+#endif
+
+void AirportQCA::notifyScanComplete(IOReturn status)
+{
+    const bool wasPending = fScanPending;
+    fScanPending = false;
+    if (!fNetIf || !wasPending) return;
+    auto *hal = static_cast<QCAPCIDevice *>(fHalDevice);
+    if (hal) hal->setDiagProp("QCAScanDoneCount", ++fDiagScanDoneCount);
+#ifdef AIRPORT_WCL
+    const IOReturn posted = postMessage(fNetIf, AirportWCL::ScanDone, &status, sizeof(status), true);
+    if (hal) {
+        hal->setDiagProp("QCAScanDoneStatus", static_cast<u32>(status));
+        hal->setDiagProp("QCAScanDonePostStatus", static_cast<u32>(posted));
+    }
+#else
+    fNetIf->postMessage(APPLE80211_M_SCAN_DONE, nullptr, 0, false);
+#endif
 }
 
 void AirportQCA::reportScanBeacon(const u8 *frame, u32 frameLength, u32 channel, u32 snr)
 {
     static const u32 kBeaconHeaderLength = 24 + 12;
+    if (channel >= 2412 && channel <= 2472) {
+        channel = (channel - 2407) / 5;
+    } else if (channel == 2484) {
+        channel = 14;
+    } else if (channel >= 5000 && channel <= 5900) {
+        channel = (channel - 5000) / 5;
+    }
     if (!fNetIf || !frame || frameLength < kBeaconHeaderLength ||
         frameLength > 2048 || channel < 1 || channel > 196 ||
         (channel > 14 && channel < 36))
@@ -893,6 +1331,9 @@ void AirportQCA::reportScanBeacon(const u8 *frame, u32 frameLength, u32 channel,
     const u8 *ies = frame + kBeaconHeaderLength;
     const u32 ieLength = frameLength - kBeaconHeaderLength;
     if (!AirportWCL::validIEs(ies, ieLength)) return;
+    if (const u32 elemChannel = QCARsn::extractBeaconChannel(ies, ieLength, channel)) {
+        channel = elemChannel;
+    }
 
     AirportWCL::BeaconMetadata *metadata = static_cast<AirportWCL::BeaconMetadata *>(
         IOMalloc(sizeof(AirportWCL::BeaconMetadata) + ieLength));
@@ -927,61 +1368,256 @@ void AirportQCA::reportScanBeacon(const u8 *frame, u32 frameLength, u32 channel,
     metadata->ieLength = (u32)AirportWCL::selectWPA2TransitionMode(
         reinterpret_cast<u8 *>(metadata + 1), ieLength);
     const size_t messageLength = sizeof(*metadata) + metadata->ieLength;
-    postMessage(fNetIf, AirportWCL::ScanResult, metadata, messageLength, true);
+#if QCA_NATIVE_JOIN_TEST
+    if ((frame[0] & 0xfc) == 0x80) {
+        fRssi = metadata->rssi;
+        fNetIf->recordBeacon(bssid, frame, frameLength,
+                             reinterpret_cast<const u8 *>(metadata), messageLength);
+    }
+#endif
+    const IOReturn postStatus = postMessage(fNetIf, AirportWCL::ScanResult, metadata, messageLength, true);
+    if (fHalDevice) {
+        auto *hal = static_cast<QCAPCIDevice*>(fHalDevice);
+        hal->setDiagProp("QCABeaconPostCount", ++fDiagBeaconPostCount);
+        hal->setDiagProp("QCABeaconPostStatus", (u32)postStatus);
+        hal->setDiagProp("QCAMgmtLastChan", channel);
+    }
     IOFree(metadata, sizeof(*metadata) + ieLength);
 }
 
 bool AirportQCA::initPCIPowerManagement(IOPCIDevice *pci)
 {
-    /* Mirror AirportItlwm::initPCIPowerManagment: rewrite the command
-       register (BusMaster | Memory | MemWrInvalidate, IO space off) and
-       force the device to D0 through the PCI Power Management
-       capability, settling 10 ms before the first MMIO access. Without
-       the PMCSR write the QCA9377 stays in the BIOS ACPI power state
-       and every target register read returns 0xFFFFFFFF. */
-    UInt16 reg16 = pci->configRead16(kIOPCIConfigCommand);
-    reg16 |= (kIOPCICommandBusMaster |
-              kIOPCICommandMemorySpace |
-              kIOPCICommandMemWrInvalidate);
-    reg16 &= ~kIOPCICommandIOSpace;
-    pci->configWrite16(kIOPCIConfigCommand, reg16);
-
-    UInt8 pmPCICapPtr = 0;
-    pci->findPCICapability(kIOPCIPowerManagementCapability, &pmPCICapPtr);
-    if (pmPCICapPtr) {
-        pci->configWrite16(pmPCICapPtr + 4, 0x8000);
-        IOSleep(10);
-    } else {
-        qca_info("No PCI Power Management capability; device assumed D0");
-    }
+    /* Rewrite PCI Command (BusMaster | Memory | MemWrInvalidate, IO off) and
+       force D0 via PMCSR + 10 ms settle before first MMIO access. */
+    QCAPCIDevice::restorePciPowerAndCommand(pci, false);
 
     PMinit();
     pci->joinPMtree(this);
-    registerPowerDriver(this, nullptr, 0);
+    const IOReturn regRet = registerPowerDriver(this, sQCAPowerStates, kQCAPowerStateCount);
+    fSleepState.pmInitialized = (regRet == IOPMNoErr);
+    pci->setProperty("QCAPMRegRet", (UInt64)(UInt32)regRet, 32);
+    pci->setProperty("QCAPMRegistered", fSleepState.pmInitialized);
+    if (!fSleepState.pmInitialized) {
+        qca_err("registerPowerDriver failed: reg=0x%x", regRet);
+        PMstop();
+    }
     return true;
+}
+
+IOReturn AirportQCA::powerStateAction(OSObject *owner, void *ordinal, void *source, void *, void *)
+{
+    AirportQCA *self = OSDynamicCast(AirportQCA, owner);
+    if (!self) return kIOReturnBadArgument;
+    if (self->isInactive() || !self->fHardwareReady) return kIOReturnNotReady;
+
+    const bool sleeping = reinterpret_cast<uintptr_t>(ordinal) == kQCAPowerStateOff;
+    if (sleeping == self->fSleepState.suspended) return kIOReturnSuccess;
+
+    if (self->fPciNub) {
+        self->fPciNub->setProperty("QCAPowerEventSource",
+                                  source == self->fNetIf ? "skywalk-interface" : "controller");
+    }
+    if (sleeping) {
+        self->sleepGated();
+    } else {
+        self->resumeGated();
+    }
+    return kIOReturnSuccess;
+}
+
+void AirportQCA::sleepGated()
+{
+    auto *hal = static_cast<QCAPCIDevice *>(fHalDevice);
+    if (!fSleepState.beginSleep(fPowerState == kQCAPowerStateOn, fDriverAvailable)) {
+        return;
+    }
+
+    fPowerState = kQCAPowerStateOff;
+    if (fPciNub) {
+        fPciNub->setProperty("QCASleepCount", (UInt64)fSleepState.sleepCount, 32);
+        fPciNub->setProperty("QCAPowerState", "sleeping");
+    }
+
+    if (fWatchdogTimer) {
+        fWatchdogTimer->cancelTimeout();
+    }
+
+    if (fScanPending) {
+        if (hal) (void)hal->abortScan();
+        notifyScanComplete(kIOReturnAborted);
+    }
+
+    if (hal) {
+#if QCA_NATIVE_JOIN_TEST
+        u8 prevBssid[6] = {};
+        memcpy(prevBssid, fConnectedBssid, sizeof(prevBssid));
+        hal->disassociate();
+        if (fLinkActive) {
+            notifyStationDisconnected(prevBssid, 3, false);
+        }
+#else
+        hal->disassociate();
+#endif
+    }
+
+#ifdef IO80211FAMILY_V2
+    if (fDriverAvailable) {
+        postDriverAvailability(false);
+    }
+#endif
+    setLinkStatus(kIONetworkLinkValid);
+    fLinkActive = false;
+
+    if (fInterruptSource) {
+        fInterruptSource->disable();
+    }
+    if (hal) {
+        hal->prepareForSleep();
+    }
+}
+
+void AirportQCA::resumeGated()
+{
+    auto *hal = static_cast<QCAPCIDevice *>(fHalDevice);
+    if (!fSleepState.beginWake()) {
+        return;
+    }
+
+    if (fPciNub) {
+        fPciNub->setProperty("QCAWakeCount", (UInt64)fSleepState.wakeCount, 32);
+        fPciNub->setProperty("QCAPowerState", "waking");
+    }
+
+    bool ok = (hal != nullptr) && hal->restorePciForWake();
+    if (fInterruptSource) {
+        fInterruptSource->enable();
+    }
+    if (ok) {
+        ok = hal->finishWake();
+    }
+
+    bool restoreAvail = false;
+    bool restoreRadio = false;
+    fSleepState.completeWake(restoreAvail, restoreRadio);
+
+    if (!ok) {
+        qca_err("Wake recovery failed");
+        fPowerState = kQCAPowerStateOff;
+        setLinkStatus(kIONetworkLinkValid);
+        if (fPciNub) fPciNub->setProperty("QCAPowerState", "wake-failed");
+        return;
+    }
+
+    uint8_t hardwareAddress[sizeof(fMacAddress.bytes)] = {};
+    hal->getMacAddress(hardwareAddress);
+    uint8_t macBits = 0;
+    for (unsigned i = 0; i < sizeof(hardwareAddress); ++i) macBits |= hardwareAddress[i];
+    if (macBits && memcmp(fMacAddress.bytes, hardwareAddress, sizeof(hardwareAddress)) != 0) {
+#ifdef IO80211FAMILY_V2
+        setHardwareAddress(hardwareAddress, sizeof(hardwareAddress));
+#else
+        IOEthernetAddress addr;
+        memcpy(addr.bytes, hardwareAddress, sizeof(addr.bytes));
+        setHardwareAddress(&addr);
+#endif
+    }
+
+    if (fWatchdogTimer) {
+        fWatchdogTimer->setTimeoutMS(kWatchDogPeriodMs);
+    }
+
+    if (restoreRadio || restoreAvail) {
+        if (fBSDInterface) {
+            enable(fBSDInterface);
+        } else {
+            fPowerState = kQCAPowerStateOn;
+            hal->start();
+            setLinkStatus(kIONetworkLinkValid);
+            fLinkActive = false;
+#ifdef IO80211FAMILY_V2
+            if (restoreAvail && !fDriverAvailable) {
+                postDriverAvailability(true);
+            }
+#endif
+        }
+    } else {
+        fPowerState = kQCAPowerStateOff;
+        setLinkStatus(kIONetworkLinkValid);
+    }
+
+    if (fPciNub) {
+        fPciNub->setProperty("QCAPowerState", "awake");
+        hal->setDiagStr("QCAWakeStage", "done");
+    }
 }
 
 IOReturn AirportQCA::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice)
 {
-    qca_info("setPowerState: state = %lu", powerStateOrdinal);
-    fPowerState = (powerStateOrdinal == 0) ? kQCAPowerStateOff : kQCAPowerStateOn;
+    (void)whatDevice;
+    handlePowerState(powerStateOrdinal, this);
     return IOPMAckImplied;
+}
+
+void AirportQCA::handlePowerState(unsigned long ordinal, IOService *source)
+{
+    if (ordinal >= kQCAPowerStateCount || isInactive() || !fHardwareReady || !fCommandGate) {
+        return;
+    }
+    fCommandGate->runAction(powerStateAction, reinterpret_cast<void *>(uintptr_t(ordinal)), source);
 }
 
 void AirportQCA::interfaceSetChannel(UInt32 channel)
 {
     if (channel == 0 || channel > 196) return;
     fChannel = channel;
-    if (fHalDevice) static_cast<QCAPCIDevice *>(fHalDevice)->setChannel(channel);
+    if (!fSleepState.suspended && fHalDevice) {
+        static_cast<QCAPCIDevice *>(fHalDevice)->setChannel(channel);
+    }
 }
 
 void AirportQCA::interfaceSetPower(bool enabled)
 {
     if (fBSDInterface) {
-        if (enabled) enable(fBSDInterface);
-        else disable(fBSDInterface);
+        if (enabled && (fPowerState != kQCAPowerStateOn || !fDriverAvailable)) {
+            enable(fBSDInterface);
+        } else if (!enabled && (fPowerState != kQCAPowerStateOff || fDriverAvailable)) {
+            disable(fBSDInterface);
+        }
     }
+    fPowerState = enabled ? kQCAPowerStateOn : kQCAPowerStateOff;
 }
+
+#ifdef IO80211FAMILY_V2
+IOReturn AirportQCA::postDriverAvailabilityGated(OSObject *owner, void *arg0, void *, void *, void *)
+{
+    AirportQCA *driver = OSDynamicCast(AirportQCA, owner);
+    return driver ? driver->postDriverAvailability(arg0 != nullptr) : kIOReturnNotReady;
+}
+
+IOReturn AirportQCA::postDriverAvailability(bool ready)
+{
+    if (!fNetIf) return kIOReturnNotReady;
+    if (fWorkQueue && !fWorkQueue->inGate()) {
+        return fCommandGate
+            ? fCommandGate->runAction(postDriverAvailabilityGated, reinterpret_cast<void *>(uintptr_t(ready)))
+            : kIOReturnNotReady;
+    }
+    if (ready) {
+        uint32_t reset = 1;
+        postMessage(fNetIf, AirportWCL::ResetInterface, &reset, sizeof(reset), true);
+    }
+    AirportWCL::DriverAvailability event = {};
+    event.version = 3;
+    event.available = ready ? 1U : 0U;
+    event.reason = ready ? 0xe0821803U : 0xe0821804U;
+    IOReturn ret = postMessage(fNetIf, AirportWCL::DriverAvailable, &event, sizeof(event), true);
+    fDriverAvailable = ready;
+    if (fHalDevice) {
+        static_cast<QCAPCIDevice *>(fHalDevice)->setDiagProp("QCADriverAvail", ready ? 1U : 0U);
+    }
+    return ret;
+}
+#endif
 
 IOReturn AirportQCA::prepareSkywalkBSDInterface(ifnet_t interface)
 {
@@ -1130,24 +1766,33 @@ IOReturn AirportQCA::getHARDWARE_VERSION(IO80211SkywalkInterface *, apple80211_v
 IOReturn AirportQCA::getCARD_CAPABILITIES(IO80211SkywalkInterface *, apple80211_capability_data *d)
 {
     if (!d) return kIOReturnBadArgument;
-    memset(d, 0, sizeof(*d));
-    d->version = APPLE80211_VERSION;
-    d->capabilities[0] = (1 << APPLE80211_CAP_WEP) | (1 << APPLE80211_CAP_TKIP) |
-        (1 << APPLE80211_CAP_AES_CCM) | (1 << APPLE80211_CAP_IBSS) | (1 << APPLE80211_CAP_PMGT);
-    d->capabilities[1] = (1 << (APPLE80211_CAP_TXPMGT - 8)) |
-        (1 << (APPLE80211_CAP_SHSLOT - 8)) | (1 << (APPLE80211_CAP_SHPREAMBLE - 8)) |
-        (1 << (APPLE80211_CAP_MONITOR - 8)) | (1 << (APPLE80211_CAP_TKIPMIC - 8)) |
-        (1 << (APPLE80211_CAP_WPA1 - 8)) | (1 << (APPLE80211_CAP_WPA2 - 8)) |
-        (1 << (APPLE80211_CAP_WPA - 8));
-    d->capabilities[2] = (1 << (APPLE80211_CAP_BURST - 16)) |
-        (1 << (APPLE80211_CAP_WME - 16)) | (1 << (APPLE80211_CAP_SHORT_GI_40MHZ - 16)) |
-        (1 << (APPLE80211_CAP_SHORT_GI_20MHZ - 16));
+    fillCardCapabilities(d);
     return kIOReturnSuccess;
 }
 IOReturn AirportQCA::getPOWER(IO80211SkywalkInterface *, apple80211_power_data *d) { if (!d) return kIOReturnBadArgument; memset(d, 0, sizeof(*d)); d->version = APPLE80211_VERSION; d->num_radios = 1; d->power_state[0] = fPowerState == kQCAPowerStateOn ? APPLE80211_POWER_ON : APPLE80211_POWER_OFF; return kIOReturnSuccess; }
 IOReturn AirportQCA::setPOWER(IO80211SkywalkInterface *, apple80211_power_data *d) { if (!d) return kIOReturnBadArgument; interfaceSetPower(d->power_state[0] != APPLE80211_POWER_OFF); return kIOReturnSuccess; }
-IOReturn AirportQCA::getCOUNTRY_CODE(IO80211SkywalkInterface *, apple80211_country_code_data *d) { if (!d) return kIOReturnBadArgument; memset(d, 0, sizeof(*d)); d->version = APPLE80211_VERSION; return kIOReturnSuccess; }
-IOReturn AirportQCA::setCOUNTRY_CODE(IO80211SkywalkInterface *, apple80211_country_code_data *) { return kIOReturnSuccess; }
+IOReturn AirportQCA::getCOUNTRY_CODE(IO80211SkywalkInterface *, apple80211_country_code_data *d)
+{
+    if (!d) return kIOReturnBadArgument;
+    memset(d, 0, sizeof(*d));
+    d->version = APPLE80211_VERSION;
+    memcpy(d->cc, fCountryCode, 3);
+    return kIOReturnSuccess;
+}
+IOReturn AirportQCA::setCOUNTRY_CODE(IO80211SkywalkInterface *, apple80211_country_code_data *d)
+{
+    if (!d) return kIOReturnBadArgument;
+    if (d->cc[0] && d->cc[0] != 'x' && d->cc[0] != 'X' &&
+        (fCountryCode[0] != (char)d->cc[0] || fCountryCode[1] != (char)d->cc[1])) {
+        fCountryCode[0] = (char)d->cc[0];
+        fCountryCode[1] = (char)d->cc[1];
+        fCountryCode[2] = '\0';
+        if (fNetIf) {
+            fNetIf->postMessage(APPLE80211_M_COUNTRY_CODE_CHANGED, nullptr, 0, false);
+        }
+    }
+    return kIOReturnSuccess;
+}
 IOReturn AirportQCA::setGET_DEBUG_INFO(IO80211SkywalkInterface *, apple80211_debug_command *) { return kIOReturnUnsupported; }
 CCLogStream *AirportQCA::getLogger() const { return fDriverLogger; }
 CommonFaultReporter *AirportQCA::getFaultReporterFromDriver() { return fDriverFaultReporter; }

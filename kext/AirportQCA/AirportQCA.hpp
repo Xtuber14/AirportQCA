@@ -19,6 +19,7 @@
 #include "include/qca_compat.h"
 #include "include/qca_hw.h"
 #include "include/qca_regs.h"
+#include "hw/QCAPciPower.hpp"
 
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/IOLib.h>
@@ -143,17 +144,50 @@ public:
 
     /* Watchdog & Periodic Timers */
     void watchdogAction(IOTimerEventSource *timer);
-    void notifyScanComplete();
+    IOReturn requestScan(const u8 *channels);
+    IOReturn abortScan();
+    void notifyScanComplete(IOReturn status = kIOReturnSuccess);
+#if QCA_NATIVE_JOIN_TEST
+    IOReturn abortStationJoin();
+    void notifyStationAssociated(const u8 *bssid, const u8 *rsnIE, u16 rsnLen);
+    void notifyStationConnected(const u8 *bssid, const u8 *ssid, u32 ssidLength, u32 channel,
+                                u32 linkRateMbps = 54, bool isHt = false, bool isVht = false,
+                                u8 maxMcs = 0, u8 bwMHz = 20);
+    void notifyStationDisconnected(const u8 *bssid, u16 reason, bool unexpected);
+    void notifyStationJoinResult(IOReturn status, const u8 *bssid, bool aborted);
+    void deliverRxPacket(const uint8_t *ethFrame, size_t ethLength);
+    const u8 *connectedBssid() const { return fLinkActive ? fConnectedBssid : nullptr; }
+    bool isLinkActive() const { return fLinkActive; }
+    u32 linkRateMbps() const { return fLinkRateMbps; }
+    bool linkIsHt() const { return fLinkIsHt; }
+    bool linkIsVht() const { return fLinkIsVht; }
+    u8 linkMaxMcs() const { return fLinkMaxMcs; }
+    u8 linkBwMHz() const { return fLinkBwMHz; }
+    const u64 *txTrafficCounters() const { return fTxPackets; }
+    const u64 *rxTrafficCounters() const { return fRxPackets; }
+    IOReturn copyExtendedBssInfo(void *data, size_t capacity);
+#endif
     void reportScanBeacon(const u8 *frame, u32 frameLength, u32 channel, u32 snr);
     IOReturn prepareSkywalkBSDInterface(ifnet_t interface);
     AirportQCAInterface *getSkywalkInterface() const { return fNetIf; }
 
 private:
+    friend class AirportQCAInterface;
+    static IOReturn scanAction(OSObject *owner, void *channels, void *abort, void *, void *);
+#if QCA_NATIVE_JOIN_TEST
+    static IOReturn stationJoinAction(OSObject *owner, void *request, void *channel, void *, void *);
+#endif
     bool createMediumTables(const IONetworkMedium **primary);
     bool initPCIPowerManagement(IOPCIDevice *pci);
+    void handlePowerState(unsigned long ordinal, IOService *source);
+    static IOReturn powerStateAction(OSObject *owner, void *ordinal, void *source, void *, void *);
+    void sleepGated();
+    void resumeGated();
 #ifdef IO80211FAMILY_V2
     bool initCCLogs();
     void releaseCCLogs();
+    IOReturn postDriverAvailability(bool ready);
+    static IOReturn postDriverAvailabilityGated(OSObject *owner, void *arg0, void *, void *, void *);
 #endif
     void interfaceSetChannel(UInt32 channel);
     void interfaceSetPower(bool enabled);
@@ -169,10 +203,34 @@ private:
 
     IOEthernetAddress          fMacAddress;
     uint32_t                   fPowerState;
+    bool                       fHardwareReady = false;
+    QCAPciPower::SleepStateTracker fSleepState;
+    UInt32                     fCurrentLinkStatus;
+    bool                       fInSetLinkStatus;
     bool                       fLinkActive;
+    bool                       fDriverAvailable;
+    bool                       fScanPending;
+    char                       fCountryCode[4];
+    uint32_t                   fDiagScanReqCount;
+    uint32_t                   fDiagBeaconPostCount;
+    uint32_t                   fDiagScanDoneCount;
     uint32_t                   fChannel;
     int32_t                    fRssi;
     int32_t                    fNoise;
+    u8                         fConnectedBssid[6];
+    u8                         fConnectedSsid[32];
+    u32                        fConnectedSsidLen;
+    u32                        fLinkRateMbps = 54;
+    bool                       fLinkIsHt = false;
+    bool                       fLinkIsVht = false;
+    u8                         fLinkMaxMcs = 0;
+    u8                         fLinkBwMHz = 20;
+    u8                         fAssocRsnIE[257];
+    u16                        fAssocRsnIELen;
+    u16                        fAuthLower;
+    u16                        fAuthUpper;
+    u64                        fTxPackets[4];
+    u64                        fRxPackets[4];
 
     /* QCA Hardware state */
     void                      *fHalDevice;

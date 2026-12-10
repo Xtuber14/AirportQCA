@@ -15,7 +15,7 @@ This project delivers two kernel extensions that work together to bring **native
 | **AirportQCA.kext** | Full 802.11ac Wi-Fi driver implementing `IO80211Controller` / `IO80211ControllerV2` | PCIe x1 | `0x168C:0x0042` |
 | **QCABluetoothFirmware.kext** | USB firmware injector for QCA Rome Bluetooth controller | USB 2.0 | `0x0CF3:0xE300` + 100+ OEM variants |
 
-**Result:** Zero third-party utilities required. Wi-Fi appears in the native menu bar, System Settings, AirDrop, and Continuity all work. Bluetooth hands off to Apple's native `IOBluetoothFamily` after firmware upload.
+Wi-Fi appears in the native menu bar and System Settings. The [Tahoe QCA9377 v18 hardware report](docs/TAHOE_QCA9377_V18.md) records the tested hardware, 2.4 GHz and 5 GHz scans, WPA2-Personal association, and sleep/wake recovery. AirDrop and Continuity are outside this tested Wi-Fi configuration. Bluetooth hands off to Apple's native `IOBluetoothFamily` after firmware upload.
 
 ---
 
@@ -23,10 +23,10 @@ This project delivers two kernel extensions that work together to bring **native
 
 ### Wi-Fi (AirportQCA)
 - **Native AirPort emulation** — Subclasses `IO80211Controller` / `IO80211ControllerV2` for full macOS integration
-- **Skywalk / IO80211InfraProtocol support** — Works on macOS Ventura, Sonoma, Sequoia, Tahoe (13–15+)
+- **Skywalk / IO80211InfraProtocol support** — Tested on macOS Tahoe 26.7.3 (25G342) with the QCA9377 configuration in the hardware report
 - **WMI-TLV control plane** — Complete BMI boot, HTC/HTT transport, firmware-6.bin + board.bin loading
 - **Hardware crypto offload** — AES-CCMP PTK/GTK key installation via firmware
-- **Apple RSN Supplicant delegation** — Native WPA2/WPA3 4-way handshake (no custom supplicant)
+- **WPA2-Personal on Tahoe** — Driver-managed 4-way handshake with key installation in the Wi-Fi firmware
 - **Copy Engine DMA** — 8-pipe CE ring management with QCA9377-specific CE5 override
 - **AppleVTD / IOMMU compatible** — Uses `IOBufferMemoryDescriptor` + `IOMapper` for DMA coherence
 - **Power management** — Full D0/D3 transitions, sleep/wake recovery
@@ -124,6 +124,8 @@ Tested on: Acer laptop with QCA9377 (Lite-On 0x04CA:0x3015).
 - macOS SDK 10.15+ (included with Xcode)
 - `xxd` (bundled with macOS)
 
+For the hardware-tested Tahoe configuration, follow the [v18 build and ABI verification steps](docs/TAHOE_QCA9377_V18.md#build-and-verify).
+
 ### Build
 ```bash
 cd kext
@@ -134,7 +136,7 @@ Output: `../build/AirportQCA.kext` and `../build/QCABluetoothFirmware.kext`
 ### Verify Build
 ```bash
 make verify
-# Checks: Mach-O 64-bit kext binary, correct architectures, codesigned
+# Displays the Mach-O file type, architectures, and headers
 ```
 
 ### Build Configuration
@@ -152,6 +154,7 @@ Detailed engineering specifications in [`docs/`](docs/):
 
 | Document | Description |
 |----------|-------------|
+| [Tahoe QCA9377 v18 hardware report](docs/TAHOE_QCA9377_V18.md) | Tested configuration, build, sleep/wake results, and reproduction steps |
 | [01 Hardware & Chipset Architecture](docs/01_HARDWARE_AND_CHIPSET_ARCHITECTURE.md) | QCA9377 silicon, PCIe/USB topology, register maps |
 | [02 Firmware Subsystem & Boot Sequence](docs/02_FIRMWARE_SUBSYSTEM_AND_BOOT_SEQUENCE.md) | BMI protocol, firmware-6.bin, Bluetooth DFU |
 | [03 Copy Engine DMA & Transport](docs/03_COPY_ENGINE_DMA_AND_TRANSPORT_ARCHITECTURE.md) | CE rings, HTC, HTT, QCA9377 CE5 override |
@@ -197,7 +200,7 @@ Contributions welcome! Please read the [contribution guidelines](CONTRIBUTING.md
 
 ### Priority Areas
 - [x] macOS 15 (Sequoia) / Tahoe Skywalk API support
-- [x] WPA3 / SAE support (via Apple RSN Supplicant)
+- [x] WPA2-Personal association on the tested Tahoe configuration
 - [x] Bluetooth suspend/resume firmware re-upload
 - [x] Comprehensive OEM USB PID support (100+ devices)
 - [ ] Bluetooth LE audio (LC3 codec) — **hardware unsupported on QCA9377**

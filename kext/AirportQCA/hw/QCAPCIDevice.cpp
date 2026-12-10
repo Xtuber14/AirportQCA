@@ -9,12 +9,17 @@
 #include "QCAHTC.hpp"
 #include "QCAWMI.hpp"
 #include "QCAHTT.hpp"
+#if QCA_NATIVE_JOIN_TEST
+#include "QCAFrameConvert.hpp"
+#endif
 #include "../AirportQCA.hpp"
 
 extern "C" unsigned char qca9377_firmware_6_bin[];
 extern "C" unsigned int qca9377_firmware_6_bin_len;
 extern "C" unsigned char qca9377_board_bin[];
 extern "C" unsigned int qca9377_board_bin_len;
+extern "C" unsigned char qca9377_board_17aa_0901_bin[];
+extern "C" unsigned int qca9377_board_17aa_0901_bin_len;
 
 static const u32 readLE32(const u8 *p)
 {
@@ -136,9 +141,11 @@ static const u32 kCeErrorRegisters[] = {
 #define FW_IND_CRASH_GRACE_MS              200
 
 static bool findFirmwareImages(const u8 *blob, u32 size, const u8 **otp, u32 *otpLen,
-                               const u8 **image, u32 *imageLen)
+                               const u8 **image, u32 *imageLen,
+                               bool *ignoreOtpResult = nullptr)
 {
     static const u8 magic[] = "QCA-ATH10K";
+    if (ignoreOtpResult) *ignoreOtpResult = false;
     if (!blob || size < sizeof(magic) || memcmp(blob, magic, sizeof(magic)) != 0) return false;
     u32 offset = (sizeof(magic) + 3U) & ~3U;
     while (offset <= size && size - offset >= 8) {
@@ -146,7 +153,13 @@ static bool findFirmwareImages(const u8 *blob, u32 size, const u8 **otp, u32 *ot
         u32 len = readLE32(blob + offset + 4);
         offset += 8;
         if (len > size - offset) return false;
-        if (id == 3) { *image = blob + offset; *imageLen = len; }
+        if (id == 2 && ignoreOtpResult && len > 0) {
+            const u32 byteIdx = ATH10K_FW_FEATURE_IGNORE_OTP_RESULT / 8U;
+            const u32 bitMask = 1U << (ATH10K_FW_FEATURE_IGNORE_OTP_RESULT % 8U);
+            if (len > byteIdx && (blob[offset + byteIdx] & bitMask) != 0) {
+                *ignoreOtpResult = true;
+            }
+        } else if (id == 3) { *image = blob + offset; *imageLen = len; }
         else if (id == 4) { *otp = blob + offset; *otpLen = len; }
         u32 padded = (len + 3U) & ~3U;
         if (padded > size - offset) return false;
@@ -166,6 +179,7 @@ QCAPCIDevice::QCAPCIDevice()
       fWmi(nullptr),
       fHtt(nullptr),
       fFwRunning(false),
+      fVdevCreated(false),
       fTargetAwake(false),
       fPcieCap(0),
       fL1PMSubstatesCap(0)
@@ -177,17 +191,33 @@ QCAPCIDevice::QCAPCIDevice()
 QCAPCIDevice::~QCAPCIDevice()
 {
     stop();
-    if (fHtt) { delete fHtt; fHtt = nullptr; }
-    if (fWmi) { delete fWmi; fWmi = nullptr; }
-    if (fHtc) { delete fHtc; fHtc = nullptr; }
-    if (fBmi) { delete fBmi; fBmi = nullptr; }
-    if (fCopyEngine) { delete fCopyEngine; fCopyEngine = nullptr; }
+    // Stop DMA before releasing rings and any packets that firmware still owns.
+    if (fPciNub && fCopyEngine) fPciNub->setBusMasterEnable(false);
+    releaseSubsystems();
 
     if (fMmioMap) {
         fMmioMap->release();
         fMmioMap = nullptr;
         fMmioBase = nullptr;
     }
+}
+
+void QCAPCIDevice::releaseSubsystems()
+{
+    if (fHtt) { delete fHtt; fHtt = nullptr; }
+    if (fWmi) { delete fWmi; fWmi = nullptr; }
+    if (fHtc) { delete fHtc; fHtc = nullptr; }
+    if (fBmi) { delete fBmi; fBmi = nullptr; }
+    if (fCopyEngine) {
+        fCopyEngine->stopPipes();
+        delete fCopyEngine;
+        fCopyEngine = nullptr;
+    }
+    fFwRunning = false;
+    fVdevCreated = false;
+    fVdevStarted = false;
+    fTargetAwake = false;
+    fTargetCrashed = false;
 }
 
 bool QCAPCIDevice::init(IOPCIDevice *pciNub, AirportQCA *driver)
@@ -205,6 +235,7 @@ bool QCAPCIDevice::init(IOPCIDevice *pciNub, AirportQCA *driver)
         return false;
     }
     fMmioBase = (volatile void*)fMmioMap->getVirtualAddress();
+    fInitialBar0Phys = fMmioMap->getPhysicalAddress();
     qca_info("BAR0 MMIO mapped at virtual address %p (size %llu)",
              fMmioBase, fMmioMap->getLength());
 
@@ -271,6 +302,11 @@ bool QCAPCIDevice::init(IOPCIDevice *pciNub, AirportQCA *driver)
         return false;
     }
 
+    QCAPciPower::MsiConfig msi;
+    if (captureMsiState(msi) && msi.valid && (msi.ctl & QCAPciPower::kMsiCtlEnableBit)) {
+        fSleepMsi = msi;
+    }
+
     return true;
 }
 
@@ -284,21 +320,28 @@ bool QCAPCIDevice::forceWake()
     for (int i = 0; i < 100; i++) {
         u32 state = read32Raw(PCIE_LOCAL_BASE_ADDRESS + RTC_STATE_ADDRESS);
         if ((state & RTC_STATE_V_MASK) == RTC_STATE_V_ON) {
+            fTargetAwake = true;
             setDiagProp("QCAWakeState", state);
             return true;
         }
         qca_mdelay(1);
     }
     u32 state = read32Raw(PCIE_LOCAL_BASE_ADDRESS + RTC_STATE_ADDRESS);
+    fTargetAwake = false;
     setDiagProp("QCAWakeState", state);
     qca_err("Target SoC did not wake (RTC state 0x%08x)", state);
     return false;
 }
 
-/* Legacy wakeTarget: now just calls forceWake for ABI compatibility.
-   The read32/write32 inline functions still call this. */
+/* Check RTC_STATE before poking PCIE_SOC_WAKE_ADDRESS so polling loops
+   do not hammer the SoC wake register while it is already ON. */
 bool QCAPCIDevice::wakeTarget()
 {
+    u32 state = read32Raw(PCIE_LOCAL_BASE_ADDRESS + RTC_STATE_ADDRESS);
+    if ((state & RTC_STATE_V_MASK) == RTC_STATE_V_ON) {
+        fTargetAwake = true;
+        return true;
+    }
     return forceWake();
 }
 
@@ -315,6 +358,9 @@ int QCAPCIDevice::warmReset()
        target CPU, warm-reset it, reprogram the Copy Engine, clear the
        LF timer, reset the CE, and wait for the ROM to signal ready. */
     u32 val;
+
+    disableAndClearIntxIrq();
+    setMsiFwMask(true);
 
     /* ath10k_pci_warm_reset_si0 (SI0_RST mask is 0 for qca6174, so the
        writes are value-preserving no-ops; mirrored for fidelity). */
@@ -343,7 +389,7 @@ int QCAPCIDevice::warmReset()
     /* ath10k ignores the result of this wait: the CE reset and the
        second CPU reset that follow are what actually revive the target,
        so bailing out here would skip half of the sequence. */
-    waitForTargetInit(1000);
+    waitForTargetInit(3000);
 
     /* ath10k_pci_warm_reset_clear_lf: disable the LF timer. */
     val = read32(RTC_SOC_BASE_ADDRESS + SOC_LF_TIMER_CONTROL0_ADDRESS);
@@ -367,7 +413,7 @@ int QCAPCIDevice::warmReset()
 
     fCopyEngine->startPipes();
 
-    return waitForTargetInit(1000);
+    return waitForTargetInit(3000);
 }
 
 int QCAPCIDevice::chipReset()
@@ -377,13 +423,23 @@ int QCAPCIDevice::chipReset()
        Leaving the reset asserted — as an earlier version did — keeps
        the SoC in reset forever and the ROM bootloader never runs. */
     qca_info("Executing SoC cold reset");
-    u32 val = read32(PCIE_LOCAL_BASE_ADDRESS + SOC_GLOBAL_RESET_ADDRESS);
+
+    /* Snapshot MSI config space before cold reset in case SOC_GLOBAL_RESET
+       clears IOPCIFamily's MSI enable/vector programming. */
+    QCAPciPower::MsiConfig msiPre;
+    if (captureMsiState(msiPre)) {
+        setDiagProp("QCAMsiCtlPre", msiPre.ctl);
+        setDiagProp("QCAMsiAddrPre", msiPre.addrLo);
+    }
+
+    wakeTarget();
+    u32 val = read32Raw(PCIE_LOCAL_BASE_ADDRESS + SOC_GLOBAL_RESET_ADDRESS);
     setDiagProp("QCADeviceResetReg", val);
     val |= 1;
-    write32(PCIE_LOCAL_BASE_ADDRESS + SOC_GLOBAL_RESET_ADDRESS, val);
+    write32Raw(PCIE_LOCAL_BASE_ADDRESS + SOC_GLOBAL_RESET_ADDRESS, val);
     qca_mdelay(20);
     val &= ~1;
-    write32(PCIE_LOCAL_BASE_ADDRESS + SOC_GLOBAL_RESET_ADDRESS, val);
+    write32Raw(PCIE_LOCAL_BASE_ADDRESS + SOC_GLOBAL_RESET_ADDRESS, val);
     qca_mdelay(20);
 
     /* The reset cleared the SoC wake state; the next MMIO access will
@@ -396,6 +452,15 @@ int QCAPCIDevice::chipReset()
     fPciNub->setBusMasterEnable(true);
     fPciNub->setMemoryEnable(true);
     fPciNub->setProperty("QCADecodeReassert", true);
+    clearDisableIntx();
+
+    if (msiPre.cap) {
+        setDiagProp("QCAMsiCtlRst", fPciNub->configRead16(msiPre.cap + 0x02));
+        (void)restoreMsiStateIfNeeded(msiPre, "QCAMsiRestored");
+    }
+
+    /* Re-wake SoC before post-reset register reads. */
+    forceWake();
 
     /* Post-reset liveness probe. */
     setDiagProp("QCAFWIndPostReset", read32(FW_INDICATOR_ADDRESS));
@@ -442,6 +507,7 @@ int QCAPCIDevice::waitForTargetInit(int timeoutMs)
     unsigned seqCount = 0;
     u32 prevValue = 0;
     bool havePrev = false;
+    bool msiActive = isMsiEnabled();
 
     while (timeoutMs > 0) {
         /* Keep the SoC awake while polling: re-validate the RTC state
@@ -450,6 +516,8 @@ int QCAPCIDevice::waitForTargetInit(int timeoutMs)
         if ((rtc & RTC_STATE_V_MASK) != RTC_STATE_V_ON) {
             if (!forceWake()) {
                 qca_err("Failed to re-wake target during polling");
+                disableAndClearIntxIrq();
+                setMsiFwMask(true);
                 return -1;
             }
         }
@@ -503,8 +571,17 @@ int QCAPCIDevice::waitForTargetInit(int timeoutMs)
                 qca_info("Target initialized successfully (indicator %u = 0x%08x)",
                          i, val);
                 recordIndicatorSequence(seqValue, seqMs, seqCount);
+                disableAndClearIntxIrq();
+                setMsiFwMask(true);
                 return 0;
             }
+        }
+
+        /* Mirror ath10k_pci_wait_for_target_init: when operating without
+           MSI, re-assert PCIE_INTR_ENABLE every 10 ms in case the target
+           wrote BAR0/CORE_CTRL after our initial write. */
+        if (!msiActive && (totalCount % 10) == 0) {
+            enablePcieInterrupts();
         }
 
         haveFirst = true;
@@ -523,6 +600,9 @@ int QCAPCIDevice::waitForTargetInit(int timeoutMs)
             if (crashGraceMs <= 0) break;
         }
     }
+
+    disableAndClearIntxIrq();
+    setMsiFwMask(true);
 
     for (unsigned i = 0; i < FW_IND_CANDIDATE_COUNT; i++) {
         char key[32];
@@ -822,13 +902,32 @@ void QCAPCIDevice::dumpTargetPcieState(const char *tag)
     }
 }
 
-/* Enable the SoC core PCIe interrupt enable register (ath10k_pci_init_irq_intx).
+/* Enable the SoC core PCIe interrupt enable register (ath10k_pci_enable_intx_irq).
    The endpoint uses this register to raise the firmware and Copy Engine
    interrupts to the host. */
 void QCAPCIDevice::enablePcieInterrupts()
 {
     write32(SOC_CORE_BASE_ADDRESS + PCIE_INTR_ENABLE_ADDRESS,
             PCIE_INTR_FIRMWARE_MASK | PCIE_INTR_CE_MASK_ALL);
+    (void)read32(SOC_CORE_BASE_ADDRESS + PCIE_INTR_ENABLE_ADDRESS);
+}
+
+/* Disable and clear legacy INTx interrupts (ath10k_pci_disable_and_clear_intx_irq). */
+void QCAPCIDevice::disableAndClearIntxIrq()
+{
+    write32(SOC_CORE_BASE_ADDRESS + PCIE_INTR_ENABLE_ADDRESS, 0);
+    write32(SOC_CORE_BASE_ADDRESS + PCIE_INTR_CLR_ADDRESS,
+            PCIE_INTR_FIRMWARE_MASK | PCIE_INTR_CE_MASK_ALL);
+    (void)read32(SOC_CORE_BASE_ADDRESS + PCIE_INTR_ENABLE_ADDRESS);
+}
+
+/* Mask or unmask firmware MSI via CORE_CTRL bit 11 (ath10k_pci_irq_msi_fw_mask/unmask). */
+void QCAPCIDevice::setMsiFwMask(bool mask)
+{
+    u32 ctrl = read32(SOC_CORE_BASE_ADDRESS + CORE_CTRL_ADDRESS);
+    if (mask) ctrl &= ~CORE_CTRL_PCIE_REG_31_MASK;
+    else ctrl |= CORE_CTRL_PCIE_REG_31_MASK;
+    write32(SOC_CORE_BASE_ADDRESS + CORE_CTRL_ADDRESS, ctrl);
 }
 
 /* Assert or de-assert the CPU interrupt mask in CORE_CTRL (ath10k_pci_wake_target_cpu).
@@ -841,16 +940,74 @@ void QCAPCIDevice::setCoreCtrlIntr(bool assert)
     write32(SOC_CORE_BASE_ADDRESS + CORE_CTRL_ADDRESS, ctrl);
 }
 
-/* Clear the PCI Device Control bit 13 (Disable INTx). macOS never programs
-   the MSI capability on this endpoint, so the device is left without any
-   interrupt path. */
+/* Ensure legacy INTx is enabled in PCI Command (bit 10) and Device Control. */
 void QCAPCIDevice::clearDisableIntx()
 {
+    if (fPciNub) {
+        u16 cmd = fPciNub->configRead16(kIOPCIConfigCommand);
+        if (cmd & PCI_CMD_INTERRUPT_DISABLE) {
+            cmd &= ~PCI_CMD_INTERRUPT_DISABLE;
+            fPciNub->configWrite16(kIOPCIConfigCommand, cmd);
+        }
+    }
     if (!fPcieCap) return;
     u16 devCtl = fPciNub->configRead16(fPcieCap + 0x08);
     if (devCtl & PCI_EXP_DEVCTL_DISABLE_INTX) {
         devCtl &= ~PCI_EXP_DEVCTL_DISABLE_INTX;
         fPciNub->configWrite16(fPcieCap + 0x08, devCtl);
+    }
+}
+
+bool QCAPCIDevice::isMsiEnabled()
+{
+    UInt8 msiCap = findStandardCapability(PCI_CAP_ID_MSI);
+    if (!msiCap || !fPciNub) return false;
+    return (fPciNub->configRead16(msiCap + 0x02) & 0x0001) != 0;
+}
+
+bool QCAPCIDevice::filterInterrupt()
+{
+    if (!fMmioBase || fInSleep || !fFwRunning) return false;
+
+    u32 rtc = read32Raw(PCIE_LOCAL_BASE_ADDRESS + RTC_STATE_ADDRESS);
+    if (rtc == 0xFFFFFFFFU || (rtc & RTC_STATE_V_MASK) != RTC_STATE_V_ON) {
+        return false;
+    }
+
+    u32 cause = read32Raw(SOC_CORE_BASE_ADDRESS + PCIE_INTR_CAUSE_ADDRESS);
+    bool pending = (cause & (PCIE_INTR_FIRMWARE_MASK | PCIE_INTR_CE_MASK_ALL)) != 0;
+    if (!isMsiEnabled() && !pending) {
+        return false;
+    }
+
+    write32Raw(SOC_CORE_BASE_ADDRESS + PCIE_INTR_ENABLE_ADDRESS, 0);
+    write32Raw(SOC_CORE_BASE_ADDRESS + PCIE_INTR_CLR_ADDRESS,
+               PCIE_INTR_FIRMWARE_MASK | PCIE_INTR_CE_MASK_ALL);
+    (void)read32Raw(SOC_CORE_BASE_ADDRESS + PCIE_INTR_ENABLE_ADDRESS);
+
+    u32 ctrl = read32Raw(SOC_CORE_BASE_ADDRESS + CORE_CTRL_ADDRESS);
+    write32Raw(SOC_CORE_BASE_ADDRESS + CORE_CTRL_ADDRESS,
+               ctrl & ~CORE_CTRL_PCIE_REG_31_MASK);
+
+    /* During polled firmware bring-up, suppress WorkLoop interrupt dispatch so
+       polled BMI/HTC rings are never drained out from under bootFirmware(). */
+    return fFwRunning;
+}
+
+void QCAPCIDevice::handleInterrupt()
+{
+    if (!fFwRunning || fTargetCrashed) return;
+    ++fIrqFireCount;
+    fIrqDiagDirty = true;
+    for (u32 pass = 0; pass < 4; ++pass) {
+        if (fCopyEngine) fCopyEngine->clearRxInterrupts();
+        serviceTargetEvents(false);
+        if (!fFwRunning || fTargetCrashed) return;
+        enablePcieInterrupts();
+        setMsiFwMask(false);
+        if (!fCopyEngine || !fCopyEngine->hasRxPending()) break;
+        disableAndClearIntxIrq();
+        setMsiFwMask(true);
     }
 }
 
@@ -1199,6 +1356,11 @@ int QCAPCIDevice::configureTarget()
     if (fBmi->writeMem(QCA_HOST_INTEREST + HI_OPTION_FLAG_OFFSET, &memVal, sizeof(memVal)) != 0)
         return -1;
 
+    /* Pass PCI device ID so QCA9377 OTP/board selection matches ath10k_init_configure_target. */
+    memVal = QCA9377_1_0_DEVICE_ID;
+    if (fBmi->writeMem(QCA_HOST_INTEREST + HI_HCI_UART_PWR_MGMT_PARAMS_EXT_OFFSET,
+                       &memVal, sizeof(memVal)) != 0) return -1;
+
     memVal = 0;
     if (fBmi->writeMem(QCA_HOST_INTEREST + HI_BE_OFFSET, &memVal, sizeof(memVal)) != 0) return -1;
     if (fBmi->writeMem(QCA_HOST_INTEREST + HI_FW_SWAP_OFFSET, &memVal, sizeof(memVal)) != 0) return -1;
@@ -1215,57 +1377,83 @@ bool QCAPCIDevice::bootFirmware()
         return false;
     }
 
-    /* 2. Clear PCI Device Control bit 13 (Disable INTx). macOS never
-       programs the MSI capability, so the device is left without any
-       interrupt path unless we clear this. */
+    /* 2. Mirror ath10k_pci_probe interrupt setup before chip_reset:
+       clear PCI Interrupt Disable, mask/clear pending IRQs, and if MSI
+       was not enabled by IOPCIFamily, enable INTx in the SoC core. */
     clearDisableIntx();
+    disableAndClearIntxIrq();
+    setMsiFwMask(true);
+    bool msiMode = isMsiEnabled();
+    setDiagStr("QCAPcieIrqActive", msiMode ? "msi" : "intx");
+    if (!msiMode) {
+        enablePcieInterrupts();
+    }
 
-    /* 3. Cold reset (ath10k_pci_cold_reset). */
-    setDiagStr("QCAResetSeq", "cold1");
+    /* 3. Mirror ath10k_pci_qca6174_chip_reset: cold reset, wait for ROM
+       INITIALIZED *before* initConfig(), then always run warmReset()
+       (QCA6174/QCA9377 requires cold + warm reset). */
+    setDiagStr("QCAResetSeq", "cold+warm");
+    setDiagStr("QCAStartStage", "fw-cold-reset");
     chipReset();
 
-    /* 4. Brief settle: let the ROM initialize hardware (including the
-       Copy Engine diagnostic window). ath10k waits for INITIALIZED here,
-       but on this hardware the ROM waits for initConfig first. */
-    setDiagStr("QCAStartStage", "fw-settle");
-    IOSleep(200);  // 200 ms for ROM to init CE hardware
+    setDiagStr("QCAStartStage", "fw-wait-cold");
+    setDiagTag("C");
+    int coldInitRet = waitForTargetInit(3000);
+    setDiagTag(nullptr);
+    setDiagProp("QCAColdInitRet", (coldInitRet == 0) ? 1U : 0U);
 
-    /* 5. Download the target-side Copy Engine configuration and the
-       service-to-CE map, then release the target from its early
-       configuration wait (ath10k_pci_init_config). This step uses the
-       Copy Engine 7 diagnostic window, which the ROM initializes early. */
+    setDiagStr("QCAStartStage", "fw-warm-reset");
+    setDiagTag("W");
+    int warmInitRet = warmReset();
+    setDiagTag(nullptr);
+    setDiagProp("QCAWarmInitRet", (warmInitRet == 0) ? 1U : 0U);
+
+    /* 4. Mirror ath10k_pci_hif_power_up: re-wake SoC, initialize host CE
+       pipes, download target CE/service config (ath10k_pci_init_config),
+       dump target pcie_state, and wake the target CPU. */
+    setDiagStr("QCAStartStage", "fw-pipes");
+    forceWake();
+    fCopyEngine->startPipes();
+
     setDiagStr("QCAStartStage", "fw-init-config");
-    if (initConfig() != 0) {
+    bool initCfgOk = (initConfig() == 0);
+    if (!initCfgOk) {
         qca_warn("Early configuration download failed; continuing");
         setDiagStr("QCAInitConfig", "failed");
     } else {
         setDiagStr("QCAInitConfig", "ok");
+        dumpTargetPcieState("Cfg");
     }
 
-    /* 6. Now wait for the ROM to signal INITIALIZED. The target should
-       advance to INITIALIZED after the host sets EARLY_CFG_DONE. */
-    setDiagStr("QCAStartStage", "fw-wait-init");
-    if (waitForTargetInit(3000) != 0) {
-        qca_err("Target did not reach INITIALIZED after initConfig");
-        return false;
-    }
-    setDiagStr("QCAIndAfterConfig", "yes");
-
-    /* 7. Enable PCIe interrupts on the SoC core and assert CPU_INTR_MASK
-       (ath10k_pci_wake_target_cpu). Now that the target is initialized,
-       it can handle interrupts. */
-    enablePcieInterrupts();
+    /* 5. Wake target CPU (ath10k_pci_wake_target_cpu). */
+    setDiagStr("QCAStartStage", "fw-wake-cpu");
     setCoreCtrlIntr(true);
+    setDiagProp("QCAFWIndPostCfgWake", read32(FW_INDICATOR_ADDRESS));
 
-    /* 8. Query ROM target info — authoritative liveness probe. */
+    /* 6. Query ROM target info — authoritative liveness probe. Attempt even
+       if FW_INDICATOR stayed 0 so diagnostics show whether BMI answers. */
     setDiagStr("QCAStartStage", "fw-bmi-send");
     snapshotRegisters("Bmi");
-    struct bmi_target_info info;
-    if (fBmi->getTargetInfo(&info) != 0) {
-        qca_err("BMI target info exchange failed");
+    struct bmi_target_info info = {};
+    int bmiRet = fBmi->getTargetInfo(&info);
+    setDiagProp("QCABmiProbeRet", (u32)bmiRet);
+    if (bmiRet != 0) {
+        qca_err("BMI target info exchange failed (cold=%d warm=%d bmi=%d)",
+                coldInitRet, warmInitRet, bmiRet);
+        snapshotRegisters("BmiFail");
+        setDiagProp("QCABfCeWrap", read32(0x00034008));
+        fCopyEngine->dumpPipeState("BF0", 0);
+        fCopyEngine->dumpPipeState("BF1", 1);
+        u32 hiFailureState = 0;
+        if (fCopyEngine->diagReadMem(QCA_HOST_INTEREST + HI_FAILURE_STATE_OFFSET,
+                                     &hiFailureState, sizeof(hiFailureState)) == 0) {
+            setDiagProp("QCABfHiFail", hiFailureState);
+        }
         setDiagStr("QCAStartStage", "fw-bmi-failed");
         return false;
     }
+    setDiagProp("QCABmiTargetVer", info.version);
+    setDiagProp("QCABmiTargetType", info.type);
     qca_info("Target Xtensa CPU active: version 0x%08x type 0x%08x", info.version, info.type);
     setDiagStr("QCAStartStage", "fw-bmi-ok");
 
@@ -1285,54 +1473,93 @@ bool QCAPCIDevice::bootFirmware()
     }
 
     setDiagStr("QCAStartStage", "fw-board");
-    /* board.bin is ath10k API-1 calibration data for the QCA9377 hw1.0 target. */
+    // Use the linux-firmware API-2 entry for the exact Lenovo subsystem.
+    const bool useLenovoBoard = fPciNub->configRead16(kIOPCIConfigSubSystemVendorID) == 0x17aa &&
+                                fPciNub->configRead16(kIOPCIConfigSubSystemID) == 0x0901;
+    const u8 *boardData = useLenovoBoard ? qca9377_board_17aa_0901_bin : qca9377_board_bin;
+    const u32 boardSize = useLenovoBoard ? qca9377_board_17aa_0901_bin_len : qca9377_board_bin_len;
     u32 boardAddress = 0;
     u32 boardInitialized = 1;
-    if (qca9377_board_bin_len != QCA9377_BOARD_DATA_SZ ||
+    if (boardSize != QCA9377_BOARD_DATA_SZ ||
         fBmi->readMem(QCA_HOST_INTEREST + HI_BOARD_DATA_OFFSET, &boardAddress, sizeof(boardAddress)) != 0 ||
-        !boardAddress || fBmi->writeMem(boardAddress, qca9377_board_bin, qca9377_board_bin_len) != 0 ||
+        !boardAddress || fBmi->writeMem(boardAddress, boardData, boardSize) != 0 ||
         fBmi->writeMem(QCA_HOST_INTEREST + HI_BOARD_DATA_INITIALIZED_OFFSET, &boardInitialized, sizeof(boardInitialized)) != 0) {
         qca_err("Unable to install QCA9377 board calibration data");
         return false;
     }
+    setDiagStr("QCABoardData", useLenovoBoard ? "api2-17aa-0901" : "api1-generic");
 
     setDiagStr("QCAStartStage", "fw-otp");
     /* Parse the ath10k firmware container and upload OTP then operational image. */
     const u8 *otp = nullptr, *image = nullptr;
     u32 otpLen = 0, imageLen = 0;
+    bool ignoreOtpResult = false;
     if (!findFirmwareImages(qca9377_firmware_6_bin, qca9377_firmware_6_bin_len,
-                            &otp, &otpLen, &image, &imageLen)) {
+                            &otp, &otpLen, &image, &imageLen, &ignoreOtpResult)) {
         qca_err("Malformed QCA9377 firmware-6 container");
         return false;
     }
+    setDiagProp("QCAIgnoreOtp", ignoreOtpResult ? 1U : 0U);
     u32 otpResult = 0;
-    if (fBmi->fastDownload(QCA9377_HW_1_0_PATCH_LOAD_ADDR, otp, otpLen) != 0 ||
-        fBmi->execute(QCA9377_HW_1_0_PATCH_LOAD_ADDR, 0, &otpResult) != 0 || otpResult != 0 ||
-        fBmi->fastDownload(QCA9377_HW_1_0_PATCH_LOAD_ADDR, image, imageLen) != 0) {
-        qca_err("QCA9377 OTP or firmware download failed");
+    const int otpDlRet = fBmi->fastDownload(QCA9377_HW_1_0_PATCH_LOAD_ADDR, otp, otpLen);
+    setDiagProp("QCAOtpDlRet", (u32)otpDlRet);
+    if (otpDlRet != 0) {
+        qca_err("QCA9377 OTP download failed (%d)", otpDlRet);
         return false;
     }
+    const int otpExecRet = fBmi->execute(QCA9377_HW_1_0_PATCH_LOAD_ADDR, 0, &otpResult);
+    setDiagProp("QCAOtpExecRet", (u32)otpExecRet);
+    setDiagProp("QCAOtpRes", otpResult);
+    if (otpExecRet != 0 || (!ignoreOtpResult && otpResult != 0)) {
+        qca_err("QCA9377 OTP execution failed (ret=%d res=0x%x)", otpExecRet, otpResult);
+        return false;
+    }
+
+    setDiagStr("QCAStartStage", "fw-firmware");
+    const int fwDlRet = fBmi->fastDownload(QCA9377_HW_1_0_PATCH_LOAD_ADDR, image, imageLen);
+    setDiagProp("QCAFwDlRet", (u32)fwDlRet);
+    if (fwDlRet != 0) {
+        qca_err("QCA9377 firmware image download failed (%d)", fwDlRet);
+        return false;
+    }
+
+    /* Disable target UART serial output via hi_serial_enable (ath10k_init_uart). */
+    setDiagStr("QCAStartStage", "fw-uart");
+    u32 serialEnable = 0;
+    if (fBmi->writeMem(QCA_HOST_INTEREST + HI_SERIAL_ENABLE_OFFSET,
+                       &serialEnable, sizeof(serialEnable)) != 0) {
+        qca_err("Failed to configure QCA9377 UART host-interest state");
+        return false;
+    }
+
+    /* Arm operational CE1/CE2 RX rings before BMI_DONE hands control to RTOS,
+       so HTC_READY arrives into pre-posted descriptors (ath10k_pci_hif_start). */
+    fCopyEngine->rxPostBuffers(1, 511);
+    fCopyEngine->rxPostBuffers(2, 127);
 
     /* Complete BMI Phase */
     setDiagStr("QCAStartStage", "fw-bmi-done");
-    if (fBmi->done() != 0) return false;
-
-    /* Wait for firmware RTOS ready */
-    setDiagStr("QCAStartStage", "fw-ready");
-    if (waitForTargetInit(3000) != 0) {
-        qca_err("Target operational firmware failed to reach ready state");
+    const int bmiDoneRet = fBmi->done();
+    setDiagProp("QCABmiDoneRet", (u32)bmiDoneRet);
+    if (bmiDoneRet != 0) {
+        qca_err("BMI_DONE failed (%d)", bmiDoneRet);
         return false;
     }
 
-    /* Connect HTC after BMI has handed control to the firmware. */
+    /* Connect HTC after BMI has handed control to the firmware (HTT first,
+       then WMI_CONTROL, using the endpoints assigned by the target). */
     setDiagStr("QCAStartStage", "fw-htc");
+    u8 httEp = ATH10K_HTC_EP_2;
+    u8 wmiEp = ATH10K_HTC_EP_1;
     if (!fHtc->init() ||
-        !fHtc->connectService(ATH10K_HTC_EP_1, ATH10K_SERVICE_WMI_CONTROL) ||
-        !fHtc->connectService(ATH10K_HTC_EP_2, ATH10K_SERVICE_HTT_DATA) ||
+        !fHtc->connectService(ATH10K_SERVICE_HTT_DATA, &httEp) ||
+        !fHtc->connectService(ATH10K_SERVICE_WMI_CONTROL, &wmiEp) ||
         !fHtc->start()) {
         qca_err("HTC ready/service setup failed");
         return false;
     }
+    fHtt->setEndpoint(httEp);
+    fWmi->setEndpoint(wmiEp);
 
     /* 8. WMI-TLV firmware announces its memory requirements before INIT. */
     setDiagStr("QCAStartStage", "fw-wmi");
@@ -1341,32 +1568,282 @@ bool QCAPCIDevice::bootFirmware()
         qca_err("WMI-TLV service-ready/init/ready handshake failed");
         return false;
     }
+    if (info.version == QCA9377_HW_1_0_DEV_VERSION || info.version == QCA9377_HW_1_1_DEV_VERSION) {
+        setDiagStr("QCAStartStage", "fw-rx-filter");
+        if (!fWmi->resetRxFilter(fMacAddr)) {
+            qca_err("QCA9377 firmware receive-filter setup failed");
+            return false;
+        }
+    }
     setDiagStr("QCAStartStage", "fw-htt");
     if (!fHtt->init()) {
         qca_err("HTT version negotiation/RX ring setup failed");
         return false;
     }
 
+#if QCA_ATH10K_PASSIVE_TEST
+    // Ath10kMac creates the scan station VDEV before programming the radio.
+    setDiagStr("QCAStartStage", "fw-scan-vdev");
+    const int vdevRet = fWmi->createVdev(0, fMacAddr);
+    setDiagProp("QCAVdevCreateRet", (u32)vdevRet);
+    if (vdevRet != 0) return false;
+    fVdevCreated = true;
+    setDiagProp("QCAVdevCreated", 1);
+#if QCA_NATIVE_JOIN_TEST
+    (void)fWmi->configureStationVdev(0, false);
+#endif
+#endif
+#if QCA_ATH10K_RADIO_TEST
+    setDiagStr("QCAStartStage", "fw-radio-chains");
+    if (!fWmi->configureRadioChains()) {
+        qca_err("QCA9377 firmware radio-chain setup failed");
+        return false;
+    }
+#endif
+    fWmi->configureActiveScan();
+
+    if (fCopyEngine) fCopyEngine->enableRxInterrupts();
+    enablePcieInterrupts();
+    setMsiFwMask(false);
     fFwRunning = true;
+    setDiagStr("QCAStartStage", "fw-done");
     qca_info("QCA9377 firmware boot completed successfully");
     return true;
 }
 
 void QCAPCIDevice::start()
 {
-    if (fFwRunning && fWmi) {
-        fWmi->createVdev(0, fMacAddr);
+    if (fFwRunning && fWmi && !fVdevCreated) {
+        const int ret = fWmi->createVdev(0, fMacAddr);
+        if (ret == 0) {
+            fVdevCreated = true;
+            setDiagProp("QCAVdevCreated", 1);
+#if QCA_NATIVE_JOIN_TEST
+            (void)fWmi->configureStationVdev(0, false);
+#endif
+        } else {
+            setDiagProp("QCAVdevCreateRet", (u32)ret);
+        }
     }
 }
 
 void QCAPCIDevice::stop()
 {
-    if (fFwRunning && fWmi) {
-        fWmi->stopVdev(0);
+    disassociate();
+}
+
+bool QCAPCIDevice::restorePciPowerAndCommand(IOPCIDevice *pciNub, bool waitForLink)
+{
+    if (!pciNub) return false;
+
+    if (waitForLink) {
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            if (pciNub->configRead16(kIOPCIConfigVendorID) == QCA9377_PCI_VENDOR_ID) {
+                break;
+            }
+            IOSleep(10);
+        }
     }
-    if (fCopyEngine) {
-        fCopyEngine->stopPipes();
+
+    UInt8 pmPCICapPtr = 0;
+    pciNub->findPCICapability(kIOPCIPowerManagementCapability, &pmPCICapPtr);
+    if (pmPCICapPtr) {
+        const UInt16 curPmcsr = pciNub->configRead16(pmPCICapPtr + 4);
+        pciNub->configWrite16(pmPCICapPtr + 4, QCAPciPower::computeD0Pmcsr(curPmcsr));
+        IOSleep(10);
+    } else {
+        qca_warn("PCI Power Management Capability not found");
     }
+
+    pciNub->setBusMasterEnable(true);
+    pciNub->setMemoryEnable(true);
+    pciNub->setIOEnable(true);
+    pciNub->configWrite8(0x41, 0);
+
+    const UInt16 curCmd = pciNub->configRead16(kIOPCIConfigCommand);
+    pciNub->configWrite16(kIOPCIConfigCommand, QCAPciPower::computeD0Command(curCmd));
+
+    return pciNub->configRead16(kIOPCIConfigVendorID) == QCA9377_PCI_VENDOR_ID;
+}
+
+bool QCAPCIDevice::captureMsiState(QCAPciPower::MsiConfig &out)
+{
+    out = {};
+    UInt8 msiCap = findStandardCapability(PCI_CAP_ID_MSI);
+    setDiagProp("QCAMsiCap", msiCap);
+    if (!msiCap || !fPciNub) return false;
+    out.cap = msiCap;
+    out.ctl = fPciNub->configRead16(msiCap + 0x02);
+    out.is64 = (out.ctl & QCAPciPower::kMsiCtl64BitAddr) != 0;
+    out.addrLo = fPciNub->configRead32(msiCap + 0x04);
+    if (out.is64) {
+        out.addrHi = fPciNub->configRead32(msiCap + 0x08);
+        out.data = fPciNub->configRead16(msiCap + 0x0c);
+    } else {
+        out.data = fPciNub->configRead16(msiCap + 0x08);
+    }
+    out.valid = (out.addrLo != 0);
+    return true;
+}
+
+bool QCAPCIDevice::restoreMsiStateIfNeeded(const QCAPciPower::MsiConfig &saved, const char *diagKey)
+{
+    if (!saved.cap || !fPciNub) return false;
+    const UInt16 ctlNow = fPciNub->configRead16(saved.cap + 0x02);
+    const UInt32 addrNow = fPciNub->configRead32(saved.cap + 0x04);
+    if (!QCAPciPower::shouldRestoreMsi(saved, ctlNow, addrNow)) return false;
+
+    fPciNub->configWrite32(saved.cap + 0x04, saved.addrLo);
+    if (saved.is64) {
+        fPciNub->configWrite32(saved.cap + 0x08, saved.addrHi);
+        fPciNub->configWrite16(saved.cap + 0x0c, saved.data);
+    } else {
+        fPciNub->configWrite16(saved.cap + 0x08, saved.data);
+    }
+    fPciNub->configWrite16(saved.cap + 0x02, saved.ctl);
+    if (diagKey) setDiagProp(diagKey, 1);
+    return true;
+}
+
+void QCAPCIDevice::prepareForSleep()
+{
+    if (fInSleep) return;
+
+    QCAPciPower::MsiConfig liveMsi;
+    if (captureMsiState(liveMsi) && liveMsi.valid &&
+        (liveMsi.ctl & QCAPciPower::kMsiCtlEnableBit)) {
+        fSleepMsi = liveMsi;
+    }
+
+    stop();
+    fInSleep = true;
+    fFwRunning = false;
+
+    if (fPciNub && fMmioBase &&
+        fPciNub->configRead16(kIOPCIConfigVendorID) == QCA9377_PCI_VENDOR_ID) {
+        const u32 rtc = read32Raw(PCIE_LOCAL_BASE_ADDRESS + RTC_STATE_ADDRESS);
+        if ((rtc & RTC_STATE_V_MASK) == RTC_STATE_V_ON && rtc != 0xFFFFFFFFU) {
+            disableAndClearIntxIrq();
+            setMsiFwMask(true);
+            if (fCopyEngine) fCopyEngine->haltPipes();
+        }
+    }
+
+    if (fPciNub) fPciNub->setBusMasterEnable(false);
+    releaseSubsystems();
+}
+
+bool QCAPCIDevice::restorePciForWake()
+{
+    if (!fPciNub) return false;
+    setDiagStr("QCAWakeStage", "pci-restore");
+
+    const bool vendorOk = restorePciPowerAndCommand(fPciNub, true);
+    setDiagProp("QCAWakeVidDid", fPciNub->configRead32(kIOPCIConfigVendorID));
+    setDiagProp("QCAWakeCmd", fPciNub->configRead16(kIOPCIConfigCommand));
+    if (!vendorOk) {
+        setDiagStr("QCAWakeStage", "failed-vid");
+        return false;
+    }
+
+    setDiagStr("QCAWakeStage", "aspm-off");
+    applyLinkPowerPolicy();
+    if (fPcieCap) {
+        setDiagProp("QCAWakeLinkCtl", fPciNub->configRead16(fPcieCap + 0x10));
+    }
+
+    const UInt32 bar0Low = fPciNub->configRead32(kIOPCIConfigBaseAddress0) & ~0xFU;
+    setDiagProp("QCAWakeBar0", bar0Low);
+    const IOPhysicalAddress mappedPhys = fMmioMap ? fMmioMap->getPhysicalAddress() : 0;
+    if (!fMmioMap || (bar0Low != 0 && (mappedPhys & 0xFFFFFFFFULL) != bar0Low)) {
+        if (fMmioMap) {
+            fMmioMap->release();
+            fMmioMap = nullptr;
+            fMmioBase = nullptr;
+        }
+        fMmioMap = fPciNub->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
+        if (!fMmioMap) {
+            setDiagStr("QCAWakeStage", "failed-bar0");
+            return false;
+        }
+        fMmioBase = (volatile void *)fMmioMap->getVirtualAddress();
+        fInitialBar0Phys = fMmioMap->getPhysicalAddress();
+        setDiagProp("QCAWakeBar0Remap", 1);
+    }
+
+    QCAPciPower::MsiConfig preMsi;
+    if (captureMsiState(preMsi)) {
+        setDiagProp("QCAWakeMsiPre", preMsi.ctl);
+    }
+    return true;
+}
+
+bool QCAPCIDevice::finishWake()
+{
+    if (!fPciNub || !fMmioBase) return false;
+
+    QCAPciPower::MsiConfig afterEnMsi;
+    if (captureMsiState(afterEnMsi)) {
+        setDiagProp("QCAWakeMsiAfterEn", afterEnMsi.ctl);
+    }
+    (void)restoreMsiStateIfNeeded(fSleepMsi, "QCAWakeMsiRestored");
+    QCAPciPower::MsiConfig postMsi;
+    if (captureMsiState(postMsi)) {
+        setDiagProp("QCAWakeMsiPost", postMsi.ctl);
+    }
+
+    u32 rtc = read32Raw(PCIE_LOCAL_BASE_ADDRESS + RTC_STATE_ADDRESS);
+    for (int i = 0; i < 5 && rtc == 0xFFFFFFFFU; ++i) {
+        IOSleep(10);
+        rtc = read32Raw(PCIE_LOCAL_BASE_ADDRESS + RTC_STATE_ADDRESS);
+    }
+    setDiagProp("QCAWakeRtc", rtc);
+    if (rtc == 0xFFFFFFFFU) {
+        setDiagStr("QCAWakeStage", "failed-mmio");
+        return false;
+    }
+
+    releaseSubsystems();
+    fInSleep = false;
+
+    setDiagStr("QCAWakeStage", "hal-alloc");
+    fCopyEngine = new QCACopyEngine(this);
+    if (!fCopyEngine || !fCopyEngine->initPipes()) {
+        setDiagStr("QCAWakeStage", "failed-ce");
+        fPciNub->setBusMasterEnable(false);
+        releaseSubsystems();
+        return false;
+    }
+
+    fBmi = new QCABMI(this);
+    fHtc = new QCAHTC(this);
+    fWmi = new QCAWMI(this);
+    fHtt = new QCAHTT(this);
+    if (!fBmi || !fHtc || !fWmi || !fHtt) {
+        setDiagStr("QCAWakeStage", "failed-alloc");
+        fPciNub->setBusMasterEnable(false);
+        releaseSubsystems();
+        return false;
+    }
+
+    setDiagStr("QCAWakeStage", "boot-fw");
+    if (!bootFirmware()) {
+        setDiagStr("QCAWakeStage", "failed-fw");
+        fPciNub->setBusMasterEnable(false);
+        releaseSubsystems();
+        return false;
+    }
+
+    start();
+
+    QCAPciPower::MsiConfig bootedMsi;
+    if (captureMsiState(bootedMsi) && bootedMsi.valid &&
+        (bootedMsi.ctl & QCAPciPower::kMsiCtlEnableBit)) {
+        fSleepMsi = bootedMsi;
+    }
+
+    setDiagStr("QCAWakeStage", "fw-done");
+    return true;
 }
 
 void QCAPCIDevice::getMacAddress(uint8_t *mac)
@@ -1384,10 +1861,86 @@ void QCAPCIDevice::setChannel(uint32_t channel)
     qca_info("Selected channel %u; firmware VDEV will start during association", channel);
 }
 
-int QCAPCIDevice::startScan()
+IOReturn QCAPCIDevice::startScan(const u8 *channels)
 {
-    return fWmi ? fWmi->startScan(0) : kIOReturnNotReady;
+    if (!fVdevCreated) start();
+    return fVdevCreated && fWmi ? fWmi->startScan(channels) : kIOReturnNotReady;
 }
+
+IOReturn QCAPCIDevice::abortScan()
+{
+    return fWmi ? fWmi->abortScan() : kIOReturnNotReady;
+}
+
+#if QCA_NATIVE_JOIN_TEST
+IOReturn QCAPCIDevice::beginStationJoin(const apple80211_assoc_data &request, u32 channel, const u8 *station)
+{
+    return fFwRunning && fVdevCreated && fWmi
+        ? fWmi->beginStationJoin(request, channel, station) : kIOReturnNotReady;
+}
+
+IOReturn QCAPCIDevice::abortStationJoin(bool voluntaryLeave)
+{
+    return fFwRunning && fWmi ? fWmi->abortStationJoin(voluntaryLeave) : kIOReturnNotReady;
+}
+
+void QCAPCIDevice::notifyStationAssociated(const u8 *bssid, const u8 *rsnIE, u16 rsnLen)
+{
+    if (fDriver) fDriver->notifyStationAssociated(bssid, rsnIE, rsnLen);
+}
+
+void QCAPCIDevice::notifyStationConnected(const u8 *bssid, const u8 *ssid, u32 ssidLength, u32 channel,
+                                          u32 linkRateMbps, bool isHt, bool isVht, u8 maxMcs, u8 bwMHz)
+{
+    if (fDriver) fDriver->notifyStationConnected(bssid, ssid, ssidLength, channel, linkRateMbps, isHt, isVht, maxMcs, bwMHz);
+}
+
+void QCAPCIDevice::notifyStationDisconnected(const u8 *bssid, u16 reason, bool unexpected)
+{
+    if (fDriver) fDriver->notifyStationDisconnected(bssid, reason, unexpected);
+}
+
+void QCAPCIDevice::notifyStationJoinResult(IOReturn status, const u8 *bssid, bool aborted)
+{
+    if (fDriver) fDriver->notifyStationJoinResult(status, bssid, aborted);
+}
+
+void QCAPCIDevice::processStationPeerEvent(const u8 *message, u32 length)
+{
+    if (fWmi) fWmi->processStationPeerEvent(message, length);
+}
+
+void QCAPCIDevice::processStationSecurityIndication(const u8 *message, u32 length)
+{
+    if (fWmi) fWmi->processStationSecurityIndication(message, length);
+}
+
+void QCAPCIDevice::processStationData(const QCAHTTRx::Payload &payload)
+{
+    if (!fWmi || !fWmi->processStationData(payload)) return;
+    if (!fDriver) return;
+    const u8 *bssid = fDriver->connectedBssid();
+    QCAFrameConvert::extractEthernetFrames(
+        payload.bytes, payload.length, payload.format, bssid,
+        [this](const uint8_t *ethFrame, size_t ethLength) {
+            if (QCAFrameConvert::ethernetType(ethFrame, ethLength) == 0x888e)
+                return;
+            if (fHtt) fHtt->recordEthEmitted();
+            fDriver->deliverRxPacket(ethFrame, ethLength);
+        },
+        !payload.isFirstMsdu);
+}
+
+void QCAPCIDevice::notifyDataTxComplete(u16 msduId, u8 txStatus)
+{
+    if (fWmi) fWmi->notifyDataTxComplete(msduId, txStatus);
+}
+
+void QCAPCIDevice::notifyManagementTxComplete(u32 id, u32 status)
+{
+    if (fWmi) fWmi->notifyManagementTxComplete(id, status);
+}
+#endif
 
 int QCAPCIDevice::associate(apple80211_assoc_data *assoc, u32 channel)
 {
@@ -1395,6 +1948,7 @@ int QCAPCIDevice::associate(apple80211_assoc_data *assoc, u32 channel)
     const u32 width = channel > 14 ? 80 : 20;
     int result = fWmi->startVdev(0, channel, width, assoc->ad_ssid, assoc->ad_ssid_len);
     if (result != 0) return result;
+    fVdevStarted = true;
     result = fWmi->createPeer(0, assoc->ad_bssid.octet);
     if (result != 0) return result;
     return fWmi->associatePeer(0, assoc->ad_bssid.octet, assoc);
@@ -1402,14 +1956,18 @@ int QCAPCIDevice::associate(apple80211_assoc_data *assoc, u32 channel)
 
 void QCAPCIDevice::disassociate()
 {
-    if (fWmi) {
-        fWmi->stopVdev(0);
-    }
+#if QCA_NATIVE_JOIN_TEST
+    abortStationJoin(true);
+#else
+    // A scan-only VDEV may exist before any station VDEV_START has run.
+    if (fFwRunning && fWmi && fVdevStarted && fWmi->stopVdev(0) == 0)
+        fVdevStarted = false;
+#endif
 }
 
 void QCAPCIDevice::installKey(apple80211_key *key)
 {
-    if (fWmi && key) {
+    if (fWmi && fVdevStarted && key) {
         fWmi->installKey(0, key);
     }
 }
@@ -1417,7 +1975,12 @@ void QCAPCIDevice::installKey(apple80211_key *key)
 UInt32 QCAPCIDevice::transmitPacket(mbuf_t m)
 {
     if (fHtt) {
+#if QCA_NATIVE_JOIN_TEST
+        const u8 vdev = fWmi ? fWmi->activeStationVdevId() : 0;
+        return fHtt->transmitPacket(m, vdev);
+#else
         return fHtt->transmitPacket(m);
+#endif
     }
     return 0;
 }
@@ -1430,21 +1993,65 @@ int QCAPCIDevice::transmitRaw80211(mbuf_t m)
     return 0;
 }
 
-void QCAPCIDevice::watchdogCheck()
+void QCAPCIDevice::serviceTargetEvents(bool publishDiags)
 {
-    if (fWmi) fWmi->pollEvents();
+    if (fTargetCrashed) return;
     if (fHtt) fHtt->receivePackets();
+    if (fWmi) fWmi->pollEvents();
+    if (publishDiags) {
+        if (fCopyEngine) fCopyEngine->flushDiagnostics();
+        if (fHtt) fHtt->flushDiagnostics();
+        if (fIrqDiagDirty) {
+            fIrqDiagDirty = false;
+            setDiagProp("QCAIrqFireCount", fIrqFireCount);
+        }
+    }
     /* Check firmware alive status */
+    if (!fFwRunning || fInSleep) return;
+    if (read32Raw(PCIE_LOCAL_BASE_ADDRESS + RTC_STATE_ADDRESS) == 0xFFFFFFFFU) return;
     u32 val = read32(FW_INDICATOR_ADDRESS);
+    if (val == 0xFFFFFFFFU) return;
     if (val & FW_IND_EVENT_PENDING) {
-        qca_err("Watchdog detected target crash (0x%08x); initiating recovery", val);
-        warmReset();
+        fTargetCrashed = true;
+        fFwRunning = false;
+        disableAndClearIntxIrq();
+        setMsiFwMask(true);
+        setDiagProp("QCACrashFwInd", val);
+        u32 hiFailureState = 0;
+        if (fCopyEngine &&
+            fCopyEngine->diagReadMem(QCA_HOST_INTEREST + HI_FAILURE_STATE_OFFSET,
+                                     &hiFailureState, sizeof(hiFailureState)) == 0) {
+            setDiagProp("QCACrashHiFail", hiFailureState);
+            if (hiFailureState >= 0x00080000U && hiFailureState != UINT32_MAX &&
+                (hiFailureState & 3U) == 0) {
+                u32 dump[60] = {};
+                if (fCopyEngine->diagReadMem(hiFailureState, dump, sizeof(dump)) == 0) {
+                    for (u32 row = 0; row < 60; row += 4) {
+                        char key[32], valBuf[48];
+                        snprintf(key, sizeof(key), "QCACrashReg%02u", row);
+                        snprintf(valBuf, sizeof(valBuf), "%08x %08x %08x %08x",
+                                 dump[row], dump[row + 1], dump[row + 2], dump[row + 3]);
+                        fPciNub->setProperty(key, valBuf);
+                    }
+                }
+            }
+        }
+        qca_err("Watchdog detected target crash (ind=0x%08x hiFail=0x%08x)", val, hiFailureState);
+        captureCrashState(0);
+#if QCA_NATIVE_JOIN_TEST
+        if (fWmi) fWmi->handleFirmwareCrash();
+#endif
     }
 }
 
-void QCAPCIDevice::notifyScanComplete()
+void QCAPCIDevice::watchdogCheck()
 {
-    if (fDriver) fDriver->notifyScanComplete();
+    serviceTargetEvents(true);
+}
+
+void QCAPCIDevice::notifyScanComplete(IOReturn status)
+{
+    if (fDriver) fDriver->notifyScanComplete(status);
 }
 
 void QCAPCIDevice::reportScanBeacon(const u8 *frame, u32 frameLength, u32 channel, u32 snr)

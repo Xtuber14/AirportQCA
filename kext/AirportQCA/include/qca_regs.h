@@ -36,6 +36,7 @@
 #define PCIE_INTR_CE_MASK(pipe)             (0x00000800 << (pipe))
 
 /* CORE_CTRL bits */
+#define CORE_CTRL_PCIE_REG_31_MASK          0x00000800
 #define CORE_CTRL_CPU_INTR_MASK             0x00002000
 
 /* SOC reset registers — offsets relative to RTC_SOC_BASE */
@@ -117,8 +118,12 @@
 #define CE_CTRL1_OFFSET                     0x00000010
 #define CE_CMD_OFFSET                       0x00000018
 #define CE_HOST_IE_OFFSET                   0x0000002C
+#define CE_HOST_IS_OFFSET                   0x00000030
 #define CE_WM_STATUS_OFFSET                 0x00000030
 #define CE_MISC_IE_OFFSET                   0x00000034
+#define CE_MISC_IS_OFFSET                   0x00000038
+#define CE_HOST_IE_COPY_COMPLETE_MASK       0x00000001
+#define CE_HOST_IS_COPY_COMPLETE_MASK       0x00000001
 #define CE_SRC_WR_INDEX_OFFSET              0x0000003C
 #define CE_DST_WR_INDEX_OFFSET              0x00000040
 #define CE_SRC_RD_INDEX_OFFSET              0x00000044
@@ -218,6 +223,7 @@ static inline int _qcaLsb(u32 mask)
 /* Host Interest structure (target RAM, addressed via BMI) */
 #define QCA_HOST_INTEREST                   0x00400800
 #define HI_APP_HOST_INTEREST_OFFSET         0x00000000
+#define HI_FAILURE_STATE_OFFSET             0x00000004
 #define HI_OPTION_FLAG_OFFSET               0x00000010
 #define HI_BE_OFFSET                        0x00000044
 #define HI_BOARD_DATA_OFFSET                0x00000054
@@ -226,6 +232,8 @@ static inline int _qcaLsb(u32 mask)
 
 /* Additional host-interest fields used by the early configuration
    (ath10k targaddrs.h, struct host_interest). */
+#define HI_SERIAL_ENABLE_OFFSET             0x00000014
+#define HI_HCI_UART_PWR_MGMT_PARAMS_EXT_OFFSET 0x000000BC
 #define HI_OPTION_FLAG2_OFFSET              0x000000CC
 #define HI_INTERCONNECT_STATE_OFFSET        0x000000F8
 #define HI_EARLY_ALLOC_OFFSET               0x00000100
@@ -270,6 +278,7 @@ static inline int _qcaLsb(u32 mask)
 #define PCI_CAP_ID_PM                        0x01
 #define PCI_CAP_ID_MSI                       0x05
 #define PCI_CAP_ID_PCIE                      0x10
+#define PCI_CMD_INTERRUPT_DISABLE            0x0400
 
 /* PCIe Device Control register (capability + 0x08). Bit 13 disables the
    legacy INTx interrupt line; the endpoint advertises MSI but macOS
